@@ -106,6 +106,11 @@ pub const CLI = dap.generate(dap.App{
         .long = "plain",
         .help = "No predictor.",
     },
+    .count = dap.Flag(u8){
+        .short = "C",
+        .shortonly = true,
+        .help = "How many.",
+    },
     .shape = dap.Flag(dap.String){
         .long = "shape",
         .help = "Mixed shapes.",

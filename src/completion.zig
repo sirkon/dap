@@ -310,6 +310,21 @@ fn model(comptime NS: type) Model {
     }
 }
 
+/// Two effective-set entries name the same flag when their long spellings
+/// match, or, for shortonly flags that have no long spelling, their short
+/// spellings. Along one chain that identity is unique, so an inherited flag
+/// keeps the index its ancestor gave it.
+fn sameFlagSpelling(comptime a: Spec, comptime b: Spec) bool {
+    if (longSpelling(a)) |al| {
+        const bl = longSpelling(b) orelse return false;
+        return std.mem.eql(u8, al, bl);
+    }
+    if (longSpelling(b) != null) return false;
+    const as = a.short orelse return false;
+    const bs = b.short orelse return false;
+    return std.mem.eql(u8, as, bs);
+}
+
 fn modelWalk(
     comptime NS: type,
     comptime inherited_flags: []const Spec,
@@ -330,7 +345,7 @@ fn modelWalk(
             // skip the injected `-h`/`--help` once per level.
             var duplicate = false;
             for (flags) |prev| {
-                if (std.mem.eql(u8, prev.long, s.long)) {
+                if (sameFlagSpelling(prev, s)) {
                     duplicate = true;
                     break;
                 }
@@ -543,6 +558,14 @@ fn appendLevelMarker(
     try out.append(allocator, '\n');
 }
 
+/// The long spelling of one spec, or `null` when it has none. A shortonly flag
+/// carries `null`; a hand-built spec with an empty long is treated the same
+/// way, as it always has been.
+fn longSpelling(comptime s: Spec) ?String {
+    const l = s.long orelse return null;
+    return if (l.len == 0) null else l;
+}
+
 /// Every value-taking flag spelling of `level` (`--long` and `-short`), in
 /// first-seen order and without duplicates. `level.flags` is the level's
 /// effective set (ancestors first, own after, the injected builtin once), not
@@ -554,10 +577,10 @@ fn valueFlagSpellings(comptime level: Level) []const String {
         var spellings: []const String = &.{};
         for (level.flags) |s| {
             if (s.vtype == bool) continue;
-            const longs: []const String = if (s.long.len == 0)
-                &.{}
+            const longs: []const String = if (longSpelling(s)) |l|
+                &[_]String{std.fmt.comptimePrint("--{s}", .{l})}
             else
-                &[_]String{std.fmt.comptimePrint("--{s}", .{s.long})};
+                &.{};
             const shorts: []const String = if (s.short) |sh|
                 if (sh.len == 0) &.{} else &[_]String{std.fmt.comptimePrint("-{s}", .{sh})}
             else
@@ -602,8 +625,8 @@ fn completionValueArms(comptime level: Level) []const CompletionValueArm {
             else
                 null;
             var spellings: []const String = &.{};
-            if (s.long.len != 0) {
-                spellings = spellings ++ &[_]String{std.fmt.comptimePrint("--{s}", .{s.long})};
+            if (longSpelling(s)) |l| {
+                spellings = spellings ++ &[_]String{std.fmt.comptimePrint("--{s}", .{l})};
             }
             if (s.short) |sh| {
                 if (sh.len != 0) {
@@ -794,10 +817,10 @@ fn completionFlagEntries(comptime level: Level) []const CompletionEntry {
     comptime {
         var entries: []const CompletionEntry = &.{};
         for (level.flags) |s| {
-            const long: []const String = if (s.long.len == 0)
-                &.{}
+            const long: []const String = if (longSpelling(s)) |l|
+                &[_]String{std.fmt.comptimePrint("--{s}", .{l})}
             else
-                &[_]String{std.fmt.comptimePrint("--{s}", .{s.long})};
+                &.{};
             const short: []const String = if (s.short) |sh|
                 if (sh.len == 0) &.{} else &[_]String{std.fmt.comptimePrint("-{s}", .{sh})}
             else
@@ -3936,7 +3959,7 @@ fn m19Expect(comptime ok: bool, comptime msg: []const u8) void {
 fn m19CountLong(comptime specs: []const Spec, comptime long: String) usize {
     comptime var n: usize = 0;
     inline for (specs) |s| {
-        if (std.mem.eql(u8, s.long, long)) n += 1;
+        if (std.mem.eql(u8, s.long.?, long)) n += 1;
     }
     return n;
 }
@@ -3944,7 +3967,9 @@ fn m19CountLong(comptime specs: []const Spec, comptime long: String) usize {
 fn m19IndexOfLong(comptime specs: []const Spec, comptime long: String) ?usize {
     comptime var found: ?usize = null;
     inline for (specs, 0..) |s, i| {
-        if (std.mem.eql(u8, s.long, long)) found = i;
+        if (s.long) |l| {
+            if (std.mem.eql(u8, l, long)) found = i;
+        }
     }
     return found;
 }
@@ -4039,10 +4064,10 @@ test "M19: level table" {
         m19Expect(levels[2].commands.len == 0, "go commands");
 
         // The effective flag set starts with the injected builtin, exactly once.
-        m19Expect(std.mem.eql(u8, levels[0].flags[0].long, "help"), "builtin help first");
+        m19Expect(std.mem.eql(u8, levels[0].flags[0].long.?, "help"), "builtin help first");
         m19Expect(std.mem.eql(u8, levels[0].flags[0].short.?, "h"), "builtin help short");
-        m19Expect(std.mem.eql(u8, levels[0].flags[1].long, "verbose"), "declaration order");
-        m19Expect(std.mem.eql(u8, levels[0].flags[2].long, "mode"), "declaration order");
+        m19Expect(std.mem.eql(u8, levels[0].flags[1].long.?, "verbose"), "declaration order");
+        m19Expect(std.mem.eql(u8, levels[0].flags[2].long.?, "mode"), "declaration order");
         for (levels) |level| {
             m19Expect(m19CountLong(level.flags, "help") == 1, "builtin help duplicates");
         }
@@ -4064,7 +4089,7 @@ test "M19: larger tree levels" {
         const want_root_flags = [_]String{ "help", "verbose", "config", "host", "port", "optional", "fast", "slow" };
         m19Expect(root.flags.len == want_root_flags.len, "root flag count");
         for (want_root_flags, 0..) |long, i| {
-            m19Expect(std.mem.eql(u8, root.flags[i].long, long), "root flag order");
+            m19Expect(std.mem.eql(u8, root.flags[i].long.?, long), "root flag order");
         }
         m19Expect(root.arguments.len == 0, "root arguments");
         m19Expect(root.commands.len == 2, "root commands");
@@ -4084,7 +4109,7 @@ test "M19: larger tree levels" {
         const build = levels[1];
         m19Expect(build.flags.len == root.flags.len, "build effective flags");
         for (root.flags, build.flags) |want, got| {
-            m19Expect(std.mem.eql(u8, want.long, got.long), "build inherited order");
+            m19Expect(std.mem.eql(u8, want.long.?, got.long.?), "build inherited order");
         }
         m19Expect(build.arguments.len == 1, "build arguments");
         m19Expect(std.mem.eql(u8, build.arguments[0].name, "target"), "build argument name");
@@ -4093,9 +4118,9 @@ test "M19: larger tree levels" {
         const serve = levels[2];
         m19Expect(serve.flags.len == root.flags.len + 1, "serve effective flags");
         for (root.flags, serve.flags[0..root.flags.len]) |want, got| {
-            m19Expect(std.mem.eql(u8, want.long, got.long), "serve inherited order");
+            m19Expect(std.mem.eql(u8, want.long.?, got.long.?), "serve inherited order");
         }
-        m19Expect(std.mem.eql(u8, serve.flags[root.flags.len].long, "serve_port"), "serve own flag");
+        m19Expect(std.mem.eql(u8, serve.flags[root.flags.len].long.?, "serve_port"), "serve own flag");
         m19Expect(serve.arguments.len == 0, "serve arguments");
         m19Expect(serve.commands.len == 1, "serve commands");
         m19Expect(std.mem.eql(u8, serve.commands[0].name, "nested"), "serve command name");
@@ -4103,7 +4128,7 @@ test "M19: larger tree levels" {
         const nested = levels[3];
         m19Expect(nested.flags.len == serve.flags.len, "nested effective flags");
         for (serve.flags, nested.flags) |want, got| {
-            m19Expect(std.mem.eql(u8, want.long, got.long), "nested inherited order");
+            m19Expect(std.mem.eql(u8, want.long.?, got.long.?), "nested inherited order");
         }
         m19Expect(nested.arguments.len == 1, "nested arguments");
         m19Expect(std.mem.eql(u8, nested.arguments[0].name, "x"), "nested argument name");
@@ -6476,7 +6501,7 @@ test "M20: argument entries are sorted, deduplicated values" {
             .name = "x",
             .kind = .argument,
             .vtype = Dup,
-            .long = "",
+            .long = null,
             .short = null,
             .required = true,
             .default = null,
@@ -6623,7 +6648,7 @@ fn m21Expect(comptime ok: bool, comptime msg: []const u8) void {
 
 fn m21Spec(comptime specs: []const Spec, comptime long: String) Spec {
     for (specs) |s| {
-        if (s.kind == .flag and std.mem.eql(u8, s.long, long)) return s;
+        if (s.kind == .flag and std.mem.eql(u8, s.long.?, long)) return s;
     }
     @compileError("no flag '--" ++ long ++ "'");
 }
@@ -6847,7 +6872,7 @@ fn m22Expect(comptime ok: bool, comptime msg: []const u8) void {
 
 fn m22FlagIndex(comptime level: Level, comptime long: String) usize {
     for (level.flags, 0..) |s, i| {
-        if (std.mem.eql(u8, s.long, long)) return i;
+        if (s.long) |l| if (std.mem.eql(u8, l, long)) return i;
     }
     @compileError("M22: no flag '--" ++ long ++ "'");
 }
@@ -7977,4 +8002,48 @@ test "M28: the handle captures the locale for repeatable renders" {
 
     try std.testing.expectEqualStrings(a, b);
     try std.testing.expect(std.mem.indexOf(u8, b, "Режим.") != null);
+}
+
+// M31: `shortonly` flags in completion: one row, primary `-C`, no alias.
+const M31Comp = generate(App{ .name = "m31c", .help = "M31c." }, .{
+    .count = Flag(u8){ .short = "C", .shortonly = true, .help = "How many." },
+    .quiet = Flag(bool){ .short = "q", .shortonly = true },
+    .alpha = Flag(bool){ .long = "alpha", .help = "Alpha." },
+});
+
+test "M31: a shortonly flag is one row with no alias" {
+    const flags = comptime completionEntriesOfKind(completionEntries(model(M31Comp).levels[0]), .flag);
+    try std.testing.expectEqual(@as(usize, 4), flags.len);
+    // Normal rows sort by spelling, the help family sorts last.
+    try std.testing.expectEqualStrings("--alpha", flags[0].spelling);
+    try std.testing.expectEqualStrings("-C", flags[1].spelling);
+    try std.testing.expect(flags[1].alias == null);
+    try std.testing.expectEqualStrings("How many.", flags[1].help);
+    try std.testing.expectEqualStrings("-q", flags[2].spelling);
+    try std.testing.expect(flags[2].alias == null);
+    try std.testing.expectEqualStrings("--help", flags[3].spelling);
+    try std.testing.expectEqualStrings("-h", flags[3].alias.?);
+}
+
+test "M31: a shortonly flag reaches every shell as `-C`" {
+    const allocator = std.testing.allocator;
+
+    const bash = try M31Comp.completion(allocator, "m31c", .bash, &M31Comp.default_locale).text();
+    defer allocator.free(bash);
+    try std.testing.expect(std.mem.indexOf(u8, bash, "'--alpha' '-C' '-q' '--help' '-h'") != null);
+    // `-C` takes a value, so it is a value flag in the per-level table.
+    try std.testing.expect(std.mem.indexOf(u8, bash, "'-C') return 0 ;;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bash, "--count") == null);
+
+    const zsh = try M31Comp.completion(allocator, "m31c", .zsh, &M31Comp.default_locale).text();
+    defer allocator.free(zsh);
+    try std.testing.expect(std.mem.indexOf(u8, zsh, "        spell=('--alpha' '-C' '-q' '--help')\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zsh, "        alias=('' '' '' '-h')\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zsh, "--count") == null);
+
+    const fish = try M31Comp.completion(allocator, "m31c", .fish, &M31Comp.default_locale).text();
+    defer allocator.free(fish);
+    try std.testing.expect(std.mem.indexOf(u8, fish, "        set spell '--alpha' '-C' '-q' '--help'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fish, "        set help 'Alpha.' 'How many.' '' 'Show context-sensitive help.'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fish, "--count") == null);
 }

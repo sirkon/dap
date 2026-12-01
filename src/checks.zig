@@ -118,8 +118,14 @@ pub fn checkDuplicates(comptime specs: []const Spec) void {
             if (a.kind != .flag) continue;
             for (specs[i + 1 ..]) |b| {
                 if (b.kind != .flag) continue;
-                if (std.mem.eql(u8, a.long, b.long)) {
-                    @compileError("duplicate long flag '--" ++ a.long ++ "' on fields '" ++ a.name ++ "' and '" ++ b.name ++ "'");
+                // A shortonly flag has no long spelling, so it can only ever
+                // collide on its short name.
+                if (a.long) |la| {
+                    if (b.long) |lb| {
+                        if (std.mem.eql(u8, la, lb)) {
+                            @compileError("duplicate long flag '--" ++ la ++ "' on fields '" ++ a.name ++ "' and '" ++ b.name ++ "'");
+                        }
+                    }
                 }
             }
             if (a.short) |sa| {
@@ -165,7 +171,7 @@ pub fn checkArgumentDefaults(comptime specs: []const Spec) void {
 /// One flag discovered somewhere in the declaration tree, together with the
 /// level path it lives at. Drives the chain uniqueness check (D6).
 pub const FlagOrigin = struct {
-    long: String,
+    long: ?String,
     short: ?String,
     field: String,
     path: []const String,
@@ -221,10 +227,14 @@ pub fn checkChainFlagNames(
         const own = levelFlagOrigins(norm, path);
         for (ancestors) |a| {
             for (own) |b| {
-                if (std.mem.eql(u8, a.long, b.long)) {
-                    @compileError("duplicate long flag '--" ++ a.long ++ "' at '" ++ levelPath(a.path) ++
-                        "' and '" ++ levelPath(b.path) ++ "'; flag names must be unique along a " ++
-                        "command chain (fields '" ++ a.field ++ "' / '" ++ b.field ++ "')");
+                if (a.long) |la| {
+                    if (b.long) |lb| {
+                        if (std.mem.eql(u8, la, lb)) {
+                            @compileError("duplicate long flag '--" ++ la ++ "' at '" ++ levelPath(a.path) ++
+                                "' and '" ++ levelPath(b.path) ++ "'; flag names must be unique along a " ++
+                                "command chain (fields '" ++ a.field ++ "' / '" ++ b.field ++ "')");
+                        }
+                    }
                 }
                 if (a.short) |sa| {
                     if (b.short) |sb| {
@@ -646,7 +656,7 @@ fn checkLevelArguments(comptime left: anytype, comptime right: anytype) void {
 /// comparability). Two flags conflict only when their levels are comparable,
 /// so sibling subtrees may reuse a spelling.
 const ConcatFlag = struct {
-    long: String,
+    long: ?String,
     short: ?String,
     path: String, // dotted declaration path, for the message only
     level: []const String, // command wire-name path, for comparability
@@ -730,8 +740,12 @@ fn checkConcatFlags(comptime left: anytype, comptime right: anytype) void {
         for (ls) |a| {
             for (rs) |b| {
                 if (!levelComparable(a.level, b.level)) continue;
-                if (std.mem.eql(u8, a.long, b.long)) {
-                    clash("flag name", "--" ++ a.long, a.path, b.path);
+                if (a.long) |la| {
+                    if (b.long) |lb| {
+                        if (std.mem.eql(u8, la, lb)) {
+                            clash("flag name", "--" ++ la, a.path, b.path);
+                        }
+                    }
                 }
                 if (a.short) |sa| {
                     if (b.short) |sb| {

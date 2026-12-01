@@ -222,13 +222,36 @@ text is the `.help` literals byte for byte. The prefilled templates are `dap.I18
 `error.UnknownTranslationKey`, never an English fallback. Shell completion is localized at generation time: the static
 descriptions of keyed flags, commands, and enumeration values render in the locale handed to `CLI.completion`.
 
+## Flag spellings and help width
+
+`Flag(T)` has two knobs beyond `long`/`short`:
+
+```zig
+.count = dap.Flag(u8){
+    .short = "C",
+    .shortonly = true,          // reachable only as -C, never --count
+    .value_placeholder = "N",   // renders -C=N instead of -C=COUNT
+    .help = "Number of items.",
+},
+```
+
+A `shortonly` flag requires a one-byte `short` from `[0-9A-Za-z]`, forbids an explicit `long`, and appears in help and
+completion as `-C` only. A `value_placeholder` overrides the uppercased-name placeholder; a direct default still wins
+in the flag section.
+
+The compact page targets `App.target_usage_width` (default 100, minimum 80) and narrows itself to the real terminal
+width, never below 40 columns. Help text wraps inside a per-section column, a flag section falls back to a stacked
+layout when the page is at most 60 columns wide or its flag column takes more than 38% of the page, and widths are
+counted in terminal columns, so CJK text aligns. Flag rows
+are ordered `--help` first, `--version` next, then by name.
+
 ## Capabilities
 
 Everything below is specified in detail in [AGENTS-SDK.md](./AGENTS-SDK.md).
 
 | Capability          | What you get                                                                                                             | Reference                                                  |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| Flags and arguments | `Flag(T)` and `Argument(T)`, verbatim wire names, short aliases, requiredness derived from defaults                      | [§3.1–3.3](./AGENTS-SDK.md#31-names-and-requirements)      |
+| Flags and arguments | `Flag(T)` and `Argument(T)`, verbatim wire names, short aliases, `shortonly` flags, custom value placeholders             | [§3.1–3.3](./AGENTS-SDK.md#31-names-and-requirements)      |
 | Defaults            | environment fallback, direct defaults, `dap.defaultValue`; precedence `argv > env > direct > zero`                       | [§3.4](./AGENTS-SDK.md#34-defaultt-and-defaultvalue)       |
 | Optional flags      | `?T` view fields so "absent" differs from zero; no defaults, no optional arguments                                       | [§3.5](./AGENTS-SDK.md#35-optional-flags)                  |
 | Help grouping       | `Group` sections and headings, flat view fields                                                                          | [§3.6](./AGENTS-SDK.md#36-groupdef-name)                   |
@@ -239,7 +262,7 @@ Everything below is specified in detail in [AGENTS-SDK.md](./AGENTS-SDK.md).
 | Enumerations        | fixed wire-name sets via `Enumeration`, per-value help, completion candidates                                            | [§4.3](./AGENTS-SDK.md#43-enumerationt-and-enum)           |
 | Validation          | `Validate.stringNotEmpty`, `Validate.intNotZero`, custom validators over wire, env and default values                    | [§11](./AGENTS-SDK.md#11-validation)                       |
 | Diagnostics         | `Diag` messages, offending token and field, Levenshtein typo suggestions, failure exit behavior                          | [§7](./AGENTS-SDK.md#7-errors-and-diagnostics)             |
-| Help rendering      | compact two-column page, `HelpData` model, custom renderers, terminal-aware highlight schemes, context-sensitive `usage` | [§8](./AGENTS-SDK.md#8-help)                               |
+| Help rendering      | width-aware compact page, `HelpData` model, custom renderers, terminal-aware highlight and width, context-sensitive `usage` | [§8](./AGENTS-SDK.md#8-help)                             |
 | Localization        | `.i18n` keys on the app, flags, arguments and commands, environment-selected locales, prefilled templates                | [§9](./AGENTS-SDK.md#9-internationalization)               |
 | Shell completion    | bash/zsh/fish scripts, install targets, static candidates, argument values                                               | [§10](./AGENTS-SDK.md#10-completion)                       |
 | Predictors          | native file fallback, `fs`, `disabled`, `launch`, `call`, `custom` callbacks through the hidden route                    | [§10.2](./AGENTS-SDK.md#102-predictors)                    |

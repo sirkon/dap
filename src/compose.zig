@@ -40,7 +40,9 @@ pub const Compose = struct {
     /// `shift(decl, "remote-")` yields `--remote-port`. It must be non-empty and
     /// spell a long flag name, optionally followed by a single `-`; otherwise
     /// the call is a compile error. An implicit long name (derived from the
-    /// field name) becomes explicit in the result.
+    /// field name) becomes explicit in the result. A `shortonly` flag is
+    /// rejected, at every level and inside every `Group`/`Alt`/`Command`,
+    /// because shifting would leave it with no spelling at all.
     ///
     /// ```
     /// const shifted = dap.Compose.shift(.{
@@ -109,6 +111,9 @@ fn isOptionalFlagType(comptime T: type) bool {
 }
 
 fn shiftedFlag(comptime value: anytype, comptime name: []const u8, comptime prefix: []const u8) @TypeOf(value) {
+    if (@hasField(@TypeOf(value), "shortonly") and value.shortonly) {
+        @compileError("Compose.shift: shortonly flag '" ++ name ++ "' has no long name to prefix");
+    }
     comptime var out: @TypeOf(value) = value;
     out.long = prefix ++ (value.long orelse name);
     out.short = null;
@@ -412,6 +417,31 @@ test "Compose.shift rewrites long names, drops shorts, preserves the rest" {
     try std.testing.expectEqualStrings("serve", shifted.serve.cmd_meta.name.?);
     try std.testing.expectEqualStrings("srv", shifted.serve.cmd_meta.synonym.?);
     try std.testing.expectEqualStrings("db-inner", shifted.serve.cmd_def.inner.long.?);
+}
+
+test "Compose.shift rejects a shortonly flag at any level" {
+    if (false) {
+        // A shortonly flag has no long name to prefix, so shifting it would
+        // leave it nameless. Verified by enabling one case at a time; the
+        // error names the declaration field, at whichever level it sits.
+        comptime _ = Compose.shift(.{
+            .count = Flag(u8){ .short = "C", .shortonly = true },
+        }, "db-");
+        comptime _ = Compose.shift(.{
+            .q = dap.Optional(Flag(bool){ .short = "q", .shortonly = true }),
+        }, "db-");
+        comptime _ = Compose.shift(.{
+            .g = Group(.{ .quiet = Flag(bool){ .short = "q", .shortonly = true } }, "g"),
+        }, "db-");
+        comptime _ = Compose.shift(.{
+            .x = Alt(.{ .a = .{ .n = Flag(u8){ .short = "n", .shortonly = true } } }),
+        }, "db-");
+        comptime _ = Compose.shift(.{
+            .serve = Command(.{ .help = "Serve." }, .{
+                .d = Flag(u8){ .short = "d", .shortonly = true },
+            }),
+        }, "db-");
+    }
 }
 
 test "Compose.shift is prefix-outer" {

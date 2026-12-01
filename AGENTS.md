@@ -10,13 +10,17 @@ declaration.
 ## Status: implemented
 
 The core pipeline is implemented and green. `zig build test` (both test roots),
-`zig test src/dap.zig` (397 tests), `zig test src/compose.zig` (428 tests,
-including the imported `dap.zig`/`checks.zig`/`completion.zig` blocks) and
-`zig test src/i18n.zig` (8 tests) pass. Runtime help and diagnostics are
-localizable: a declaration names translations by i18n key, `parse` selects a
+`zig test src/dap.zig` (447 tests), `zig test src/compose.zig` (479 tests,
+including the imported `dap.zig`/`checks.zig`/`completion.zig`/`width.zig`
+blocks) and `zig test src/i18n.zig` (8 tests) pass. Runtime help and diagnostics
+are localizable: a declaration names translations by i18n key, `parse` selects a
 locale from `init.minimal.environ` through a comptime builder, and the selected
-locale travels in the `View`. The milestone-tagged M1–M29 blocks are the plan
-of record; there is no `PLAN.md`.
+locale travels in the `View`. Compact help is width-aware: the page targets
+`App.target_usage_width`, narrows to the real terminal width (terminal query
+first, `COLUMNS` second), wraps inside a per-section help column, and falls back
+to a stacked layout on a narrow page or when the flag column takes more than
+38% of the page. The milestone-tagged M1–M33 blocks are the plan of record;
+there is no `PLAN.md`.
 
 - `src/dap.zig` holds the DSL, spec normalization, `generate`,
   `Enumeration`, `Command`, `Alt`, runtime help (`HelpData` +
@@ -46,12 +50,16 @@ of record; there is no `PLAN.md`.
   `checks.zig`; `dap.zig` never imports it.
 - `src/stdcompare.zig` holds the private `levenshtein` helper the suggester
   ranks with; it is imported directly by `dap.zig` (not re-exported).
+- `src/width.zig` owns terminal-width measurement: `visualWidth`,
+  `codepointWidth` and `terminalColumns`, plus the private platform bindings.
+  It imports only `std`, knows nothing about `dap.zig`, and is imported
+  directly by `dap.zig` (like `stdcompare.zig`, without a bridge).
 - `src/completion_fixture.zig` is the predictor fixture application: it
   declares two callbacks (the plain pair and the mixed helped/bare/wide/spaced
   set behind `--shape`), native and binary filesystem targets, `disabled`,
-  `launch`, `call`, and positional predictors, and its `main` calls `parse` so
-  the shell route works. `completion-test` builds it as
-  `dap-completion-fixture`.
+  `launch`, `call`, a `shortonly` flag (`-C`) and positional predictors, and
+  its `main` calls `parse` so the shell route works. `completion-test` builds
+  it as `dap-completion-fixture`.
 - `src/completion_test.zig` is the opt-in shell integration suite; it imports
   the public module and the fixture, and is compiled only by the
   `completion-test` step.
@@ -86,11 +94,19 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`,
   `VariantNamed`, `Alt`, `Validate`, `DecodeError`, `ParseError`,
   `SuggestValid`, `Suggest`, `Diag`, `HelpData`, `HelpError`, `I18n`) come
   first.
+- The private width arithmetic (`min_usage_width`, `staticWidth`,
+  `parseColumns`, `columnsFromEnviron`, `effectiveWidth`) sits beside the
+  highlight helpers, before the compact-help scaffolding.
 - The private compact-help scaffolding (`HelpStyle`, `HelpSegment`, `HelpRow`,
-  `HelpSection`, `HelpValue`, `helpStyleCode`, `helpSegmentsWidth`, the
+  `HelpSection`, `HelpValue`, `HelpFlagFamily`/`helpFlagFamily`/
+  `helpFlagSortKey`/`helpFlagLess`/`flagRowOrder`, `helpStyleCode`,
+  `helpSegmentsWidth`, `isCjkBreak`, `HelpEmitter`/`emitStyledRange`/
+  `appendWrappedSegments`/`fillRowRight`/`wrapPlainTextLine`,
+  the
   `appendHelpStyled`/`appendHelpSegments`/`appendFlagUsage`/`appendDefaultClause`/
   `appendValuesClause`/`appendValuesBlock`/`appendSpaces` family,
-  `fillRowsValues`, `hasDeclaredHelp`, `upperDup`), the file-private
+  `flagPlaceholder`/`flagKeyToken`, `fillRowsValues`, `hasDeclaredHelp`,
+  `upperDup`), the file-private
   `HelpData` free helpers (`freeFlag`/`freeFlags`/`freeFlagGroups`/
   `freeArguments`/`freeArgGroups`/`freeCommands`/`freeValues`), the scope-merge family
   (`emptyHelpData`, `sameGroupName`, `absorbScope`, `isBuiltinHelp`,
@@ -99,6 +115,10 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`,
   `MergedDecl`, `withBuiltinHelp`, `renderHelpWithStyle`) follow, along with
   the locale-threading helpers (`resolve`, `buildErrorText`,
   `printDiagnosticsStandalone`, `defaultEntries`/`defaultKeys`).
+- `src/width.zig` — the width module. Public `visualWidth`, `codepointWidth`
+  and `terminalColumns` come first, then the private `zero_width`/
+  `double_width` range tables, the `linuxColumns`/`c_console`/`win_console`
+  platform bindings, then the tests. It imports only `std` and `builtin`.
 - `src/i18n.zig` — the i18n module. Public `I18n` (`Error`, `Entry`, `Locale`
   with its `Meta`/`Builtin`/`Diag` tables, `Builder`, `normalizeTag`,
   `tagFromEnviron`) comes first, then the private `english` template, the
@@ -313,8 +333,12 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`,
     no leading or trailing `-`) or such a name plus one trailing `-`. Every
     flag, at every level and inside every `Group`/`Alt`/`Command`, gets
     `long = prefix ++ (old_long orelse field_name)` and `short = null`.
-    Field names, group names, `Alt` tags, command wire names, arguments and
-    defaults/validations/help/i18n/predictors are preserved. Composition is
+    Field names, group names, `Alt` tags, command wire names, arguments,
+    defaults/validations/help/i18n/predictors and `value_placeholder` are
+    preserved. A `shortonly` flag is rejected at compile time at every level
+    (inside `Group`, `Alt` and `Command` too) with
+    `Compose.shift: shortonly flag '<field>' has no long name to prefix`, since
+    prefixing would leave it nameless. Composition is
     prefix-outer: `shift(shift(d, "a-"), "b-")` yields `--b-a-…`.
     `dap` still does not validate long names declared directly; the predicate
     is applied by `shift` only.
@@ -527,6 +551,79 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`,
   A downgraded page is byte-identical to one from a `.flat` declaration,
   because widths are measured before codes are added. `helpTextDeclared` is
   the non-pub authoritative entry the byte-level snapshots call.
+- The width model is independent of the color model. `App.target_usage_width`
+  (default `100`, values below 80 are a `@compileError` in `generate`) is the
+  page's declared target, copied into every child `App` by `subApp`.
+  `staticWidth(configured, cols)` clamps a measured terminal width into
+  `[40, configured]`, so the declaration is a ceiling and a tiny terminal still
+  gets a readable page. `columnsFromEnviron(environ)` reads `COLUMNS` (POSIX
+  through `std.process.Environ.getPosix`, Windows through `getWindows` with a
+  UTF-16 literal) and treats `0`, empty and garbage as "no width".
+  `effectiveWidth(configured, file, environ)` asks
+  `width_mod.terminalColumns(file)` first, then `COLUMNS`, then the
+  declaration. `COLUMNS` is a fallback, consulted only on paths that own an
+  `environ`: the help intercept, the failure page and the standalone
+  diagnostics. `usage`, `helpText` and `helpTextDeclared` receive no `Init`,
+  so they never read it. `helpTextDeclared`, `helpData()` and any
+  `contextHelpText` with `file = null` are declarative: the width is exactly
+  `target_usage_width`, the OS is never queried, and byte-level snapshots stay
+  deterministic.
+- `HelpData.target_usage_width` records the declaration and `HelpData.width`
+  the page width actually used; `0` means unbounded (no wrapping, the
+  pre-width layout). `helpData` seeds both from the declaration,
+  `emptyHelpData` sets both to `0`, and `absorbScope` copies both from the
+  source so a merged page never renders at `0`.
+- Compact geometry, in terminal columns rather than bytes. `visualWidth`
+  decodes UTF-8 and sums `codepointWidth`: 0 for control code points,
+  combining marks and zero-width forms, 2 for the EastAsianWidth W/F ranges,
+  1 otherwise (ZWJ sequences are not resolved, and malformed UTF-8 contributes
+  one column per offending byte). Constants: `indent` `"  "`,
+  `column_padding` 4, `stack_max_width` 60, `stack_left_percent` 38,
+  `stacked_help_offset` 10, `arg_window_floor` 12. The help column `h` is
+  computed once per section as `indent.len + left_size + column_padding`,
+  where `left_size` is the widest left key in the section. The flag column is
+  `indent.len + left_size + column_padding / 2`, its share of the page is
+  measured without floating point, and a flag section switches as a whole to
+  the stacked form when `width != 0` and either `width <= stack_max_width` or
+  `flag_column * 100 > stack_left_percent * width` (exactly 38% stays
+  two-column); the key then keeps its own line and the help starts at column
+  10, wrapping at the same offset. Argument and command sections never stack
+  and keep a window floor of 12. The right side is a `[]const HelpSegment`
+  (help, `Default value: …`, `Possible values: …` and
+  single-space separators), each fragment carrying its own style, so a
+  highlight never spans a line break. Wrapping is greedy at `win = width - h`
+  (clamped to at least 1): a break is allowed after a run of ASCII spaces and
+  immediately after CJK punctuation (`。`, `，`, `、`, `；`, `：`, `！`, `？`),
+  nothing else; a word wider than the window prints whole and is never
+  truncated, and a literal `'
+'` is a hard break followed by `h` spaces.
+  Usage headers, section headings and keys are never wrapped. The value block
+  keeps `H + 2`/`H + 4`; a branch's help continues at
+  `h + 4 + name_width + 4`. `info` and `error_text` wrap with offset 0 and
+  window `width`, and `printDiagnosticsStandalone` wraps each assembled line
+  the same way, falling back to the unwrapped line on failure.
+- Flag rows inside a flag section are ordered `help` family, then `version`
+  family, then by `toLower(shortonly ? short : name)` compared bytewise, stably
+  (a tie keeps declaration order). Family classification mirrors
+  `completionFamily` in `src/completion.zig` and reads the primary spelling
+  only, so `--verbose` with `-v` stays normal while a lone `-h`/`-v` is
+  pinned. The usage header, argument sections, command sections and `Alt`
+  clauses keep declaration order; the stacked form shares the regular order.
+- `Flag(T).shortonly` drops the long spelling: the flag is reachable only as
+  `-<short>`, `Spec.long` is `null`, and `--field` falls through to the typo
+  suggester. It requires a `short` and forbids an explicit `long` (both
+  `@compileError`). A declared `short` must be exactly one ASCII byte from
+  `[0-9A-Za-z]`, so the `-1`/`-2` `Alt` branches stay legal. In help a
+  shortonly flag renders `-C=<PLACEHOLDER>` (value) or `[-c]` (bool) in the
+  usage pattern and `-C=<PLACEHOLDER>` as its section key, with no `", "` and
+  no `    ` filler. `HelpData.Flag.shortonly` marks it and `Flag.name` holds
+  the declaration field name, which the default placeholder derives from.
+  Completion gives it one row: primary `-C`, alias `null`.
+- `Flag(T).value_placeholder` overrides the `<VAL>` placeholder shown in help
+  (default `upperDup(long orelse field name)`); a `bool` flag rejects it at
+  comptime. `HelpData.Flag.value_placeholder` carries the declared override
+  (owned) and `flagPlaceholder` computes the printable text. A direct default
+  still wins in the section key.
 - Typo suggestions ride on `Diag`. When a flag token matches no declaration
   (`consumeLongFlag`/`consumeShortFlag` fall-through) or a bare token overflows
   a level's argument slots (`assignPositional`), the failure site calls

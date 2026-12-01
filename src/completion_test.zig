@@ -888,6 +888,8 @@ test "completion integration: bash predictors" {
     try bashExpect(work, "rooted wildcard", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test --assets ''", 2, &.{ "alpha.txt", "beta.txt", "sub/" });
     try bashExpect(work, "rooted descent", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test --assets sub/", 2, &.{"sub/deep.txt"});
     try bashExpect(work, "rooted eq re-attach", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test --assets=al", 1, &.{"--assets=alpha.txt"});
+    try bashExpect(work, "shortonly flag", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test -C", 1, &.{"-C"});
+    try bashExpect(work, "shortonly has no long spelling", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test --cou", 1, &.{});
     try bashExpect(work, "callback positional", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test pick ''", 2, &.{ "alpha", "beta" });
     try bashExpect(work, "filesystem positional", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test pick alpha ''", 3, &.{
         "assets/", "native-dir/", "native-file.txt", "plain.txt",
@@ -955,6 +957,8 @@ test "completion integration: zsh predictors" {
     try zshExpectDisplays(work, "zsh rooted wildcard", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test --assets ''", &.{ "alpha.txt", "beta.txt", "sub/" });
     try zshExpectDisplays(work, "zsh rooted descent", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test --assets sub/", &.{"sub/deep.txt"});
     try zshExpectDisplays(work, "zsh rooted eq re-attach", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test --assets=al", &.{"--assets=alpha.txt"});
+    try zshExpectDisplays(work, "zsh shortonly flag", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test -C", &.{"-C  -- How many."});
+    try zshExpectDisplays(work, "zsh shortonly has no long spelling", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test --cou", &.{});
     try zshExpectDisplays(work, "zsh callback positional", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test pick ''", &.{
         "alpha  -- Alpha value.",
         "beta",
@@ -1015,6 +1019,8 @@ test "completion integration: fish predictors" {
     defer std.testing.allocator.free(res.stderr);
     try expectSuccess("fish -n predictors", res);
 
+    try fishExpectLines(work, "fish shortonly flag", PREDICTOR_SCRIPT_FISH, "dap-predictor-test -C", &.{"-C\t-- How many."});
+    try fishExpectLines(work, "fish shortonly has no long spelling", PREDICTOR_SCRIPT_FISH, "dap-predictor-test --cou", &.{});
     try fishExpectLines(work, "fish callback descriptions", PREDICTOR_SCRIPT_FISH, "dap-predictor-test --cb ", &.{
         "alpha\tAlpha value.",
         "beta",

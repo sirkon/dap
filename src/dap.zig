@@ -30,6 +30,7 @@
 
 const std = @import("std");
 const stdcompare = @import("stdcompare.zig");
+const width_mod = @import("width.zig");
 const i18n_mod = @import("i18n.zig");
 comptime {
     _ = i18n_mod;
@@ -101,6 +102,11 @@ pub const App = struct {
     help: String,
     /// Translation key for `help`; resolved through the selected locale.
     i18n: ?String = null,
+
+    /// Desired usage-page width in terminal columns. The compact renderer
+    /// never exceeds it, but may narrow the page to the real terminal width.
+    /// Values below 80 are a compile error.
+    target_usage_width: usize = 100,
 
     help_renderer: struct {
         style: HelpRendererStyle = @unionInit(HelpRendererStyle, "compact", {}),
@@ -204,6 +210,62 @@ fn effectiveHighlight(configured: HelpRendererHighlight, file: std.Io.File, no_c
     return staticHighlight(configured, ansi, no_color);
 }
 
+/// Lowest width the renderer ever targets, even when a terminal reports fewer
+/// columns: below it the two-column layout is unreadable anyway, so wrapping
+/// too late beats wrapping into a column of two.
+const min_usage_width = 40;
+
+/// Clamp a measured terminal width into `[min_usage_width, configured]`. A
+/// `null` measurement (no terminal, failed query, no `COLUMNS`) keeps the
+/// configured width. Pure, so the arithmetic is testable without a terminal.
+fn staticWidth(configured: usize, cols: ?usize) usize {
+    const real = cols orelse return configured;
+    return @max(@min(real, configured), min_usage_width);
+}
+
+/// Parse a decimal `COLUMNS` value. Empty, non-numeric and zero all mean "no
+/// width", so a stale variable cannot collapse the page.
+fn parseColumns(value: []const u8) ?usize {
+    if (value.len == 0) return null;
+    for (value) |b| {
+        if (!std.ascii.isDigit(b)) return null;
+    }
+    const cols = std.fmt.parseUnsigned(usize, value, 10) catch return null;
+    return if (cols == 0) null else cols;
+}
+
+/// `COLUMNS` from `environ`, consulted only when the terminal query fails.
+/// `null` environments (the paths that never receive an `Init`) report no
+/// width.
+fn columnsFromEnviron(environ: ?std.process.Environ) ?usize {
+    const env = environ orelse return null;
+    return switch (@import("builtin").os.tag) {
+        .windows => blk: {
+            const wide = env.getWindows(std.unicode.utf8ToUtf16LeStringLiteral("COLUMNS")) orelse break :blk null;
+            var buf: [24]u8 = undefined;
+            if (wide.len > buf.len) break :blk null;
+            for (wide, 0..) |unit, i| {
+                if (unit > 0x7F) break :blk null;
+                buf[i] = @intCast(unit);
+            }
+            break :blk parseColumns(buf[0..wide.len]);
+        },
+        else => blk: {
+            const value = env.getPosix("COLUMNS") orelse break :blk null;
+            break :blk parseColumns(value);
+        },
+    };
+}
+
+/// The width a destination should render at: the terminal's own width when it
+/// has one, else `COLUMNS`, else the configured target. Width and color are
+/// decided independently, so a redirected page keeps the configured width
+/// without losing the configured highlight rules.
+fn effectiveWidth(configured: usize, file: std.Io.File, environ: ?std.process.Environ) usize {
+    const cols = width_mod.terminalColumns(file) orelse columnsFromEnviron(environ);
+    return staticWidth(configured, cols);
+}
+
 /// String cause I'm bored of it.
 pub const String = []const u8;
 
@@ -235,8 +297,17 @@ pub fn Flag(comptime T: type) type {
         /// Long flag name. Optional. Can be derived from an anonymous field name.
         long: ?String = null,
 
-        /// Short flag name, optional (meh).
+        /// Short flag name, optional (meh). Exactly one ASCII byte from
+        /// `[0-9A-Za-z]` when declared.
         short: ?String = null,
+
+        /// Drop the long spelling: the flag is reachable only as `-<short>`.
+        /// Requires `short` and forbids `long`.
+        shortonly: bool = false,
+
+        /// Overrides the value placeholder (`<VAL>`) shown in help. Defaults to
+        /// `upperDup(long orelse field name)`. Not allowed on a `bool` flag.
+        value_placeholder: ?String = null,
 
         /// Default value, must be the value of the type above.
         default: ?Default(T) = null,
@@ -874,10 +945,18 @@ pub const HelpData = struct {
 
     /// A single flag entry.
     pub const Flag = struct {
-        /// Long wire name, e.g. `dry_run` or an explicit `.long`.
+        /// Long wire name, e.g. `dry_run` or an explicit `.long`. For a
+        /// `shortonly` flag, which has no long spelling, this holds the
+        /// declaration field name, which the default placeholder derives from.
         name: String,
         /// Short wire name, without the dash.
         short: ?String,
+        /// True when the flag has no long spelling: it is reachable only as
+        /// `-<short>` and renders without a `--long` form.
+        shortonly: bool = false,
+        /// Declared override for the value placeholder (`<VAL>`) shown in
+        /// help, or `null` to derive it from `name`. Owned by this entry.
+        value_placeholder: ?String = null,
         /// Help string.
         help: String,
         /// Rendered default value: the direct value, `$NAME` for an
@@ -979,6 +1058,12 @@ pub const HelpData = struct {
     /// `App.help_renderer.highlight`; the codes are borrowed static strings and
     /// are not freed by `deinit`.
     highlight: HelpRendererHighlight = .{ .flat = {} },
+    /// The declaration's requested page width in terminal columns
+    /// (`App.target_usage_width`). A renderer never exceeds it.
+    target_usage_width: usize,
+    /// The width this page is rendered at. `0` means unbounded: the renderer
+    /// performs no wrapping at all, which is the pre-width-model layout.
+    width: usize,
 
     pub fn deinit(self: *HelpData, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -990,6 +1075,7 @@ pub const HelpData = struct {
             for (g.flags) |o| {
                 allocator.free(o.name);
                 if (o.short) |sh| allocator.free(sh);
+                if (o.value_placeholder) |p| allocator.free(p);
                 allocator.free(o.help);
                 if (o.default) |dv| allocator.free(dv);
                 if (o.alt) |av| allocator.free(av);
@@ -1055,7 +1141,10 @@ pub const HelpData = struct {
     ) HelpError!String {
         const indent = "  ";
         const column_padding = 4;
-        const max_left = 30;
+        const stack_max_width = 60;
+        const stack_left_percent = 38;
+        const stacked_help_offset = 10;
+        const arg_window_floor = 12;
 
         var arena_state = std.heap.ArenaAllocator.init(allocator);
         defer arena_state.deinit();
@@ -1071,7 +1160,8 @@ pub const HelpData = struct {
         // usage header, highlighted with the error token.
         if (self.error_text) |e| {
             if (e.len > 0) {
-                try appendHelpStyled(&out, allocator, hl, .error_msg, e);
+                const parts = [_]HelpSegment{.{ .text = e, .style = .error_msg }};
+                try appendWrappedSegments(&out, allocator, arena, hl, 0, self.width, &parts);
                 try out.append(allocator, '\n');
             }
         }
@@ -1122,19 +1212,18 @@ pub const HelpData = struct {
                 if (o.optional) continue;
                 try out.append(allocator, ' ');
                 if (bool_flag) {
-                    const token = try std.fmt.allocPrint(arena, "[--{s}]", .{o.name});
+                    const token = if (o.shortonly)
+                        try std.fmt.allocPrint(arena, "[-{s}]", .{o.short orelse o.name})
+                    else
+                        try std.fmt.allocPrint(arena, "[--{s}]", .{o.name});
                     try appendHelpStyled(&out, allocator, hl, .usage_optional, token);
                     continue;
                 }
                 // The dashes and the assignment sign stay inside the name
                 // token so the whole `--flag=` run is highlighted continuously.
-                const name_token = if (o.takes_value)
-                    try std.fmt.allocPrint(arena, "--{s}=", .{o.name})
-                else
-                    try std.fmt.allocPrint(arena, "--{s}", .{o.name});
-                try appendHelpStyled(&out, allocator, hl, .usage_required_name, name_token);
+                try appendHelpStyled(&out, allocator, hl, .usage_required_name, try flagKeyToken(arena, o));
                 if (o.takes_value) {
-                    try appendHelpStyled(&out, allocator, hl, .usage_required_value, try upperDup(arena, o.name));
+                    try appendHelpStyled(&out, allocator, hl, .usage_required_value, try flagPlaceholder(arena, o));
                 }
             }
         }
@@ -1183,8 +1272,10 @@ pub const HelpData = struct {
         try out.append(allocator, '\n');
 
         if (self.info.len > 0 or self.info_i18n != null) {
+            const info = try resolve(locale, self.info_i18n, self.info);
+            const parts = [_]HelpSegment{.{ .text = info, .style = .plain }};
             try out.append(allocator, '\n');
-            try appendHelpStyled(&out, allocator, hl, .plain, try resolve(locale, self.info_i18n, self.info));
+            try appendWrappedSegments(&out, allocator, arena, hl, 0, self.width, &parts);
             try out.append(allocator, '\n');
         }
 
@@ -1239,26 +1330,28 @@ pub const HelpData = struct {
                 }
             }
             const rows = try arena.alloc(HelpRow, group.flags.len);
-            for (group.flags, 0..) |o, ri| {
+            const row_order = try flagRowOrder(arena, group.flags);
+            for (row_order, 0..) |oi, ri| {
+                const o = group.flags[oi];
                 var left: std.ArrayList(HelpSegment) = .empty;
-                if (o.short) |sh| {
-                    try left.append(arena, .{ .text = try std.fmt.allocPrint(arena, "-{s}", .{sh}), .style = .flags_name });
-                    try left.append(arena, .{ .text = ", ", .style = .plain });
-                } else if (have_short) {
-                    try left.append(arena, .{ .text = "    ", .style = .plain });
+                // A shortonly flag has no long spelling, so its short name is
+                // the whole key: no separator and no filler.
+                if (o.shortonly) {
+                    try left.append(arena, .{ .text = try flagKeyToken(arena, o), .style = .flags_name });
+                } else {
+                    if (o.short) |sh| {
+                        try left.append(arena, .{ .text = try std.fmt.allocPrint(arena, "-{s}", .{sh}), .style = .flags_name });
+                        try left.append(arena, .{ .text = ", ", .style = .plain });
+                    } else if (have_short) {
+                        try left.append(arena, .{ .text = "    ", .style = .plain });
+                    }
+                    try left.append(arena, .{ .text = try flagKeyToken(arena, o), .style = .flags_name });
                 }
-                // The dashes and the assignment sign are part of the name
-                // token so the whole `--name=` run is colored continuously.
-                const long_token = if (o.takes_value)
-                    try std.fmt.allocPrint(arena, "--{s}=", .{o.name})
-                else
-                    try std.fmt.allocPrint(arena, "--{s}", .{o.name});
-                try left.append(arena, .{ .text = long_token, .style = .flags_name });
                 if (o.takes_value) {
                     if (o.default) |d| {
                         try left.append(arena, .{ .text = d, .style = .flags_value });
                     } else {
-                        try left.append(arena, .{ .text = try upperDup(arena, o.name), .style = .flags_value });
+                        try left.append(arena, .{ .text = try flagPlaceholder(arena, o), .style = .flags_value });
                     }
                 }
                 rows[ri] = .{
@@ -1267,7 +1360,7 @@ pub const HelpData = struct {
                     .values = try fillRowsValues(arena, locale, o.values),
                 };
             }
-            sections[si] = .{ .heading = group.name orelse locale.meta.flags, .rows = rows };
+            sections[si] = .{ .heading = group.name orelse locale.meta.flags, .rows = rows, .is_flags = true };
             si += 1;
         }
 
@@ -1289,73 +1382,48 @@ pub const HelpData = struct {
             var left_size: usize = 0;
             for (section.rows) |r| {
                 const w = helpSegmentsWidth(r.left);
-                if (w > left_size and w < max_left) left_size = w;
+                if (w > left_size) left_size = w;
             }
-            // Absolute column where the right column starts. Every row of the
-            // section lands there, on the same line or on a continuation line.
-            const h = indent.len + left_size + column_padding;
+            // Absolute column where the right column starts in the regular
+            // two-column form.
+            const regular_h = indent.len + left_size + column_padding;
+            // A flag section switches to the stacked form as a whole: `h` is
+            // shared, so the choice cannot vary per row. Argument and command
+            // sections never stack.
+            const stacks = section.is_flags and self.width != 0 and blk: {
+                const flags_col = indent.len + left_size + column_padding / 2;
+                if (self.width <= stack_max_width) break :blk true;
+                break :blk flags_col * 100 > stack_left_percent * self.width;
+            };
+            const h: usize = if (stacks) stacked_help_offset else regular_h;
+            const win: usize = if (self.width == 0)
+                0
+            else if (section.is_flags)
+                @max(if (self.width > h) self.width - h else 0, 1)
+            else
+                @max(if (self.width > h) self.width - h else 0, arg_window_floor);
+
             for (section.rows) |r| {
                 const left_w = helpSegmentsWidth(r.left);
-                const wide = left_w >= max_left;
-                try out.appendSlice(allocator, indent);
-                try appendHelpSegments(&out, allocator, hl, r.left);
-
-                const has_default_clause = r.default_clause != null;
                 // The form is chosen from the declaration, never from the
                 // resolved text: a translation cannot change the geometry.
                 const inline_form = r.values.len <= 4 and !hasDeclaredHelp(r.values);
-                if (inline_form) {
-                    const has_values = r.values.len > 0;
-                    // Padding to `h` precedes the first fragment; an
-                    // overflowing left column continues on the next line at
-                    // the same column. No right content means no padding.
-                    if (r.help.len > 0 or has_default_clause or has_values) {
-                        if (wide) {
-                            try out.append(allocator, '\n');
-                            try out.appendSlice(allocator, indent);
-                            try appendSpaces(&out, allocator, left_size + column_padding);
-                        } else {
-                            try appendSpaces(&out, allocator, left_size - left_w + column_padding);
-                        }
+                const right = try fillRowRight(arena, locale, r, inline_form);
+                try out.appendSlice(allocator, indent);
+                try appendHelpSegments(&out, allocator, hl, r.left);
+                if (right.len > 0) {
+                    if (stacks) {
+                        // The key keeps its own line; the help window starts
+                        // at the fixed stacked offset.
+                        try out.append(allocator, '\n');
+                        try appendSpaces(&out, allocator, h);
+                    } else {
+                        try appendSpaces(&out, allocator, left_size - left_w + column_padding);
                     }
-                    var emitted = false;
-                    if (r.help.len > 0) {
-                        try appendHelpStyled(&out, allocator, hl, .plain, r.help);
-                        emitted = true;
-                    }
-                    if (r.default_clause) |dv| {
-                        if (emitted) try out.append(allocator, ' ');
-                        try appendDefaultClause(&out, allocator, hl, locale, dv);
-                        emitted = true;
-                    }
-                    if (has_values) {
-                        if (emitted) try out.append(allocator, ' ');
-                        try appendValuesClause(&out, allocator, hl, locale, r.values);
-                    }
-                } else {
-                    // Column form: the help text and an argument's default
-                    // clause share the first line, then the branch block.
-                    if (r.help.len > 0 or has_default_clause) {
-                        if (wide) {
-                            try out.append(allocator, '\n');
-                            try out.appendSlice(allocator, indent);
-                            try appendSpaces(&out, allocator, left_size + column_padding);
-                        } else {
-                            try appendSpaces(&out, allocator, left_size - left_w + column_padding);
-                        }
-                        var emitted = false;
-                        if (r.help.len > 0) {
-                            try appendHelpStyled(&out, allocator, hl, .plain, r.help);
-                            emitted = true;
-                        }
-                        if (r.default_clause) |dv| {
-                            if (emitted) try out.append(allocator, ' ');
-                            try appendDefaultClause(&out, allocator, hl, locale, dv);
-                        }
-                    }
-                    if (r.values.len > 0) {
-                        try appendValuesBlock(&out, allocator, hl, locale, indent, h, r.values);
-                    }
+                    try appendWrappedSegments(&out, allocator, arena, hl, h, win, right);
+                }
+                if (!inline_form and r.values.len > 0) {
+                    try appendValuesBlock(&out, allocator, arena, hl, locale, h, self.width, r.values);
                 }
                 try out.append(allocator, '\n');
             }
@@ -1467,11 +1535,72 @@ const HelpRow = struct {
     default_clause: ?[]const u8 = null,
 };
 
-/// A compact-help section: a heading plus its rows.
+/// A compact-help section: a heading plus its rows. `is_flags` marks the
+/// sections that may switch to the stacked form; argument and command
+/// sections always keep the two-column layout.
 const HelpSection = struct {
     heading: []const u8,
     rows: []const HelpRow,
+    is_flags: bool = false,
 };
+
+/// Family partition of a flag row in the help listing. It mirrors
+/// `completionFamily`: the `help` and `version` families are pinned ahead of
+/// everything else, and classification reads the primary spelling only, so a
+/// `--verbose` flag that also owns `-v` stays normal.
+const HelpFlagFamily = enum(u8) { help, version, normal };
+
+fn helpFlagFamily(o: HelpData.Flag) HelpFlagFamily {
+    if (o.shortonly) {
+        const sh = o.short orelse return .normal;
+        if (std.mem.eql(u8, sh, "h")) return .help;
+        if (std.mem.eql(u8, sh, "v")) return .version;
+        return .normal;
+    }
+    if (std.mem.eql(u8, o.name, "help")) return .help;
+    if (std.mem.eql(u8, o.name, "version")) return .version;
+    return .normal;
+}
+
+/// Byte-wise key a flag row is ordered by inside its family: the lowercased
+/// long name, or the lowercased short name for a `shortonly` flag.
+fn helpFlagSortKey(o: HelpData.Flag) []const u8 {
+    return if (o.shortonly) (o.short orelse o.name) else o.name;
+}
+
+fn helpFlagLess(a: HelpData.Flag, b: HelpData.Flag) bool {
+    const fa = @intFromEnum(helpFlagFamily(a));
+    const fb = @intFromEnum(helpFlagFamily(b));
+    if (fa != fb) return fa < fb;
+    const ka = helpFlagSortKey(a);
+    const kb = helpFlagSortKey(b);
+    const n = @min(ka.len, kb.len);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const ca = std.ascii.toLower(ka[i]);
+        const cb = std.ascii.toLower(kb[i]);
+        if (ca != cb) return ca < cb;
+    }
+    return ka.len < kb.len;
+}
+
+/// Stable order of one flag group's rows: `help`, then `version`, then the
+/// remaining flags by lowercased name. A tie keeps declaration order, and the
+/// stacked form shares this order because it only changes the geometry.
+fn flagRowOrder(alloc: std.mem.Allocator, flags: []const HelpData.Flag) std.mem.Allocator.Error![]const usize {
+    const idx = try alloc.alloc(usize, flags.len);
+    for (idx, 0..) |*slot, i| slot.* = i;
+    var i: usize = 1;
+    while (i < idx.len) : (i += 1) {
+        const cur = idx[i];
+        var j = i;
+        while (j > 0 and helpFlagLess(flags[cur], flags[idx[j - 1]])) : (j -= 1) {
+            idx[j] = idx[j - 1];
+        }
+        idx[j] = cur;
+    }
+    return idx;
+}
 
 fn helpStyleCode(hl: HelpHighlight, style: HelpStyle) []const u8 {
     return switch (style) {
@@ -1490,10 +1619,210 @@ fn helpStyleCode(hl: HelpHighlight, style: HelpStyle) []const u8 {
     };
 }
 
+/// Terminal-column width of a run of fragments, measured on the raw text.
 fn helpSegmentsWidth(parts: []const HelpSegment) usize {
     var n: usize = 0;
-    for (parts) |p| n += p.text.len;
+    for (parts) |p| n += width_mod.visualWidth(p.text);
     return n;
+}
+
+/// Code points that end a word: a line break is allowed immediately after
+/// them, exactly as terminals treat CJK prose. A word is a maximal run
+/// without a break opportunity and keeps its trailing punctuation.
+fn isCjkBreak(cp: u21) bool {
+    return switch (cp) {
+        0x3001, 0x3002, 0xFF01, 0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F => true,
+        else => false,
+    };
+}
+
+/// Streaming writer of styled compact-help text. It keeps one style open
+/// across adjacent runs so a wrapped word never reopens the same scheme, and
+/// closes it before every line break so no escape sequence spans two lines.
+const HelpEmitter = struct {
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    hl: HelpHighlight,
+    open: []const u8 = "",
+
+    fn close(self: *HelpEmitter) std.mem.Allocator.Error!void {
+        if (self.open.len == 0) return;
+        try self.out.appendSlice(self.allocator, self.hl.reset);
+        self.open = "";
+    }
+
+    fn write(self: *HelpEmitter, style: HelpStyle, text: []const u8) std.mem.Allocator.Error!void {
+        if (text.len == 0) return;
+        const pre = helpStyleCode(self.hl, style);
+        if (pre.len == 0) {
+            try self.close();
+        } else if (!std.mem.eql(u8, pre, self.open)) {
+            try self.close();
+            try self.out.appendSlice(self.allocator, pre);
+            self.open = pre;
+        }
+        try self.out.appendSlice(self.allocator, text);
+    }
+
+    fn newline(self: *HelpEmitter) std.mem.Allocator.Error!void {
+        try self.close();
+        try self.out.append(self.allocator, '\n');
+    }
+};
+
+/// Write `flat[start..end]` through `emitter`, grouping consecutive bytes
+/// that share a style.
+fn emitStyledRange(
+    emitter: *HelpEmitter,
+    flat: []const u8,
+    styles: []const HelpStyle,
+    start: usize,
+    end: usize,
+) std.mem.Allocator.Error!void {
+    var i = start;
+    while (i < end) {
+        const style = styles[i];
+        var j = i + 1;
+        while (j < end and styles[j] == style) : (j += 1) {}
+        try emitter.write(style, flat[i..j]);
+        i = j;
+    }
+}
+
+/// Emit the right-hand fragments of one row, wrapping them greedily at
+/// `win` columns. `offset` is the absolute column where the content starts,
+/// so every continuation line is indented by it. `win == 0` disables wrapping
+/// entirely, which is the unbounded layout.
+///
+/// A break is allowed after a run of ASCII spaces and immediately after a CJK
+/// punctuation code point. A word wider than the window is printed whole.
+/// Nothing is truncated. A literal `'\n'` is a hard break followed by
+/// `offset` spaces.
+fn appendWrappedSegments(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    hl: HelpHighlight,
+    offset: usize,
+    win: usize,
+    parts: []const HelpSegment,
+) std.mem.Allocator.Error!void {
+    if (parts.len == 0) return;
+    var emitter = HelpEmitter{ .out = out, .allocator = allocator, .hl = hl };
+    if (win == 0) {
+        for (parts) |p| try emitter.write(p.style, p.text);
+        try emitter.close();
+        return;
+    }
+
+    var total: usize = 0;
+    for (parts) |p| total += p.text.len;
+    if (total == 0) return;
+
+    const flat = try arena.alloc(u8, total);
+    const styles = try arena.alloc(HelpStyle, total);
+    var k: usize = 0;
+    for (parts) |p| {
+        @memcpy(flat[k .. k + p.text.len], p.text);
+        @memset(styles[k .. k + p.text.len], p.style);
+        k += p.text.len;
+    }
+
+    var col: usize = offset;
+    var at_line_start = true;
+    var pending_sep: ?[2]usize = null;
+    var i: usize = 0;
+    while (i < flat.len) {
+        const b = flat[i];
+        if (b == '\n') {
+            try emitter.newline();
+            try appendSpaces(out, allocator, offset);
+            col = offset;
+            at_line_start = true;
+            pending_sep = null;
+            i += 1;
+            continue;
+        }
+        if (b == ' ') {
+            const start = i;
+            while (i < flat.len and flat[i] == ' ') : (i += 1) {}
+            pending_sep = .{ start, i };
+            continue;
+        }
+        const start = i;
+        while (i < flat.len) {
+            const c = flat[i];
+            if (c == ' ' or c == '\n') break;
+            if (c < 0x80) {
+                i += 1;
+                continue;
+            }
+            const seq_len = std.unicode.utf8ByteSequenceLength(c) catch {
+                i += 1;
+                continue;
+            };
+            if (i + seq_len > flat.len) {
+                i += 1;
+                continue;
+            }
+            const cp = std.unicode.utf8Decode(flat[i .. i + seq_len]) catch {
+                i += 1;
+                continue;
+            };
+            i += seq_len;
+            if (isCjkBreak(cp)) break;
+        }
+        const word_w = width_mod.visualWidth(flat[start..i]);
+        const sep_w: usize = if (pending_sep) |s| width_mod.visualWidth(flat[s[0]..s[1]]) else 0;
+        if (!at_line_start and col > offset and (col - offset) + sep_w + word_w > win) {
+            try emitter.newline();
+            try appendSpaces(out, allocator, offset);
+            col = offset;
+            at_line_start = true;
+        }
+        if (!at_line_start) {
+            if (pending_sep) |s| {
+                try emitStyledRange(&emitter, flat, styles, s[0], s[1]);
+                col += sep_w;
+            }
+        }
+        try emitStyledRange(&emitter, flat, styles, start, i);
+        col += word_w;
+        at_line_start = false;
+        pending_sep = null;
+    }
+    try emitter.close();
+}
+
+/// Build the right-hand fragments of one row: the help text, an argument's
+/// default clause and the inline values clause, separated by single spaces.
+/// Each fragment carries its own style, so highlighting never leaks across a
+/// line break.
+fn fillRowRight(
+    arena: std.mem.Allocator,
+    locale: *const I18n.Locale,
+    row: HelpRow,
+    inline_form: bool,
+) std.mem.Allocator.Error![]const HelpSegment {
+    var parts: std.ArrayList(HelpSegment) = .empty;
+    const sep = HelpSegment{ .text = " ", .style = .plain };
+    if (row.help.len > 0) try parts.append(arena, .{ .text = row.help, .style = .plain });
+    if (row.default_clause) |dv| {
+        if (parts.items.len > 0) try parts.append(arena, sep);
+        try parts.append(arena, .{ .text = locale.meta.default_value, .style = .plain });
+        try parts.append(arena, .{ .text = dv, .style = .flags_value });
+        try parts.append(arena, .{ .text = ".", .style = .plain });
+    }
+    if (inline_form and row.values.len > 0) {
+        if (parts.items.len > 0) try parts.append(arena, sep);
+        try parts.append(arena, .{ .text = locale.meta.possible_values, .style = .plain });
+        for (row.values, 0..) |v, i| {
+            if (i != 0) try parts.append(arena, .{ .text = ", ", .style = .plain });
+            try parts.append(arena, .{ .text = v.name, .style = .flags_value });
+        }
+        try parts.append(arena, .{ .text = ".", .style = .plain });
+    }
+    return parts.items;
 }
 
 /// Append `text` wrapped in the codes of `style`, with a trailing reset when
@@ -1532,72 +1861,46 @@ fn appendSpaces(
     while (left > 0) : (left -= 1) try out.append(allocator, ' ');
 }
 
-/// Append one argument's default clause: the locale's `default_value` label,
-/// the value highlighted as a flag value, and a terminating period.
-fn appendDefaultClause(
-    out: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    hl: HelpHighlight,
-    locale: *const I18n.Locale,
-    value: []const u8,
-) std.mem.Allocator.Error!void {
-    try appendHelpStyled(out, allocator, hl, .plain, locale.meta.default_value);
-    try appendHelpStyled(out, allocator, hl, .flags_value, value);
-    try out.append(allocator, '.');
-}
-
-/// Append the single-line values clause: the locale's `possible_values`
-/// label, the branch names in declaration order joined by `, `, each
-/// highlighted as a flag value, and a terminating period. Callers only reach
-/// here with at least one branch.
-fn appendValuesClause(
-    out: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
-    hl: HelpHighlight,
-    locale: *const I18n.Locale,
-    values: []const HelpValue,
-) std.mem.Allocator.Error!void {
-    try appendHelpStyled(out, allocator, hl, .plain, locale.meta.possible_values);
-    for (values, 0..) |v, i| {
-        if (i != 0) try out.appendSlice(allocator, ", ");
-        try appendHelpStyled(out, allocator, hl, .flags_value, v.name);
-    }
-    try out.append(allocator, '.');
-}
-
 /// Append the column-form value block below a row: the label line at `h + 2`
 /// (the label is `possible_values` without its trailing space) and one line
 /// per branch at `h + 4`, names padded to the longest name in the block.
-/// Branches whose help resolved to empty print only their name. There is no
-/// trailing period here; it belongs to the single-line form.
+/// Branches whose help resolved to empty print only their name; a branch help
+/// wraps with its continuation column at the start of that help text. There is
+/// no trailing period here; it belongs to the single-line form.
 fn appendValuesBlock(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
     hl: HelpHighlight,
     locale: *const I18n.Locale,
-    indent: []const u8,
     h: usize,
+    width: usize,
     values: []const HelpValue,
 ) std.mem.Allocator.Error!void {
     var name_width: usize = 0;
     for (values) |v| {
-        if (v.name.len > name_width) name_width = v.name.len;
+        const w = width_mod.visualWidth(v.name);
+        if (w > name_width) name_width = w;
     }
 
     try out.append(allocator, '\n');
-    try out.appendSlice(allocator, indent);
-    try appendSpaces(out, allocator, h + 2 - indent.len);
+    try appendSpaces(out, allocator, h + 2);
     try appendHelpStyled(out, allocator, hl, .plain, std.mem.trimEnd(u8, locale.meta.possible_values, " \t"));
 
     for (values) |v| {
         try out.append(allocator, '\n');
-        try out.appendSlice(allocator, indent);
-        try appendSpaces(out, allocator, h + 4 - indent.len);
+        try appendSpaces(out, allocator, h + 4);
         try appendHelpStyled(out, allocator, hl, .flags_value, v.name);
         if (v.help.len > 0) {
-            try appendSpaces(out, allocator, name_width - v.name.len);
+            try appendSpaces(out, allocator, name_width - width_mod.visualWidth(v.name));
             try appendHelpStyled(out, allocator, hl, .plain, "  - ");
-            try appendHelpStyled(out, allocator, hl, .plain, v.help);
+            const help_col = h + 4 + name_width + 4;
+            const win = if (width == 0)
+                0
+            else
+                @max(if (width > help_col) width - help_col else 0, 1);
+            const parts = [_]HelpSegment{.{ .text = v.help, .style = .plain }};
+            try appendWrappedSegments(out, allocator, arena, hl, help_col, win, &parts);
         }
     }
 }
@@ -1623,6 +1926,30 @@ fn fillRowsValues(
     return out;
 }
 
+/// Wrap one plain line at `width` columns with no indentation and return the
+/// caller-owned result. `width == 0` disables wrapping.
+fn wrapPlainTextLine(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    width: usize,
+) std.mem.Allocator.Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const parts = [_]HelpSegment{.{ .text = text, .style = .plain }};
+    try appendWrappedSegments(
+        &out,
+        allocator,
+        arena_state.allocator(),
+        HelpHighlight.resolve(.{ .flat = {} }),
+        0,
+        width,
+        &parts,
+    );
+    return out.toOwnedSlice(allocator);
+}
+
 fn hasDeclaredHelp(values: []const HelpValue) bool {
     for (values) |v| {
         if (v.has_help) return true;
@@ -1636,6 +1963,32 @@ fn upperDup(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error
     return buf;
 }
 
+/// The printable value placeholder of one flag: the declared override, else
+/// the name uppercased. Borrowed when the declaration supplies one, so the
+/// caller must not free the result.
+fn flagPlaceholder(arena: std.mem.Allocator, o: HelpData.Flag) std.mem.Allocator.Error![]const u8 {
+    return o.value_placeholder orelse try upperDup(arena, o.name);
+}
+
+/// The left-hand token of one flag row or usage fragment: `--name`, `--name=`,
+/// `-C` or `-C=`. The dashes and the assignment sign are folded in so the whole
+/// run is highlighted continuously. A shortonly flag has no long spelling, so
+/// its short name (or, for a hand-built entry without one, the stored name)
+/// stands alone.
+fn flagKeyToken(arena: std.mem.Allocator, o: HelpData.Flag) std.mem.Allocator.Error![]u8 {
+    if (o.shortonly) {
+        const name = o.short orelse o.name;
+        return if (o.takes_value)
+            try std.fmt.allocPrint(arena, "-{s}=", .{name})
+        else
+            try std.fmt.allocPrint(arena, "-{s}", .{name});
+    }
+    return if (o.takes_value)
+        try std.fmt.allocPrint(arena, "--{s}=", .{o.name})
+    else
+        try std.fmt.allocPrint(arena, "--{s}", .{o.name});
+}
+
 /// Append one flag's usage fragment, `--name` or `--name=VALUE`, to `out`
 /// with the name/value segments highlighted using the usage required-flag
 /// tokens. The dashes and the assignment sign are folded into the name token
@@ -1647,13 +2000,9 @@ fn appendFlagUsage(
     hl: HelpHighlight,
     o: HelpData.Flag,
 ) std.mem.Allocator.Error!void {
-    const name_token = if (o.takes_value)
-        try std.fmt.allocPrint(arena, "--{s}=", .{o.name})
-    else
-        try std.fmt.allocPrint(arena, "--{s}", .{o.name});
-    try appendHelpStyled(out, allocator, hl, .usage_required_name, name_token);
+    try appendHelpStyled(out, allocator, hl, .usage_required_name, try flagKeyToken(arena, o));
     if (o.takes_value) {
-        try appendHelpStyled(out, allocator, hl, .usage_required_value, try upperDup(arena, o.name));
+        try appendHelpStyled(out, allocator, hl, .usage_required_value, try flagPlaceholder(arena, o));
     }
 }
 
@@ -1672,6 +2021,7 @@ fn freeValues(allocator: std.mem.Allocator, values: []HelpData.Value) void {
 fn freeFlag(allocator: std.mem.Allocator, o: HelpData.Flag) void {
     allocator.free(o.name);
     if (o.short) |sh| allocator.free(sh);
+    if (o.value_placeholder) |p| allocator.free(p);
     allocator.free(o.help);
     if (o.default) |dv| allocator.free(dv);
     if (o.alt) |av| allocator.free(av);
@@ -1719,7 +2069,8 @@ fn freeCommands(allocator: std.mem.Allocator, cmds: []HelpData.CommandInfo) void
 }
 
 /// An all-empty [`HelpData`]: `deinit` on it is a no-op. The move discipline
-/// of the scope merge depends on this shape.
+/// of the scope merge depends on this shape. Both width fields are `0`, so an
+/// accumulator wraps nothing until a real scope is absorbed into it.
 fn emptyHelpData() HelpData {
     return .{
         .name = "",
@@ -1729,6 +2080,8 @@ fn emptyHelpData() HelpData {
         .usage_alts = &.{},
         .commands = &.{},
         .highlight = .{ .flat = {} },
+        .target_usage_width = 0,
+        .width = 0,
     };
 }
 
@@ -1742,7 +2095,7 @@ fn sameGroupName(a: ?String, b: ?String) bool {
 /// Fold one deeper scope into the accumulated one (D5): flag groups merge by
 /// name (entries moved, duplicate header strings freed), arg groups, commands,
 /// `info` and `name` are replaced (deepest wins), `usage_alts` are appended,
-/// `highlight` is overwritten.
+/// `highlight` and both width fields are overwritten.
 ///
 /// Every allocation is performed before anything is freed, and neither `dst`
 /// nor `src` is mutated until the final, infallible commit. On error both stay
@@ -1833,6 +2186,8 @@ fn absorbScope(
     allocator.free(dst.name);
     dst.name = src.name;
     dst.highlight = src.highlight;
+    dst.target_usage_width = src.target_usage_width;
+    dst.width = src.width;
 
     allocator.free(src.flag_groups);
     src.* = emptyHelpData();
@@ -1951,20 +2306,27 @@ fn contextHelpData(comptime NS: type, allocator: std.mem.Allocator, v: anytype) 
 /// Render [`contextHelpData`] once with the app's configured renderer. Called
 /// from `usage`, from `parse`'s help intercept, and from the failure path.
 /// `file` is the destination whose ANSI capability decides the effective
-/// highlight, or `null` for the authoritative (declared) one.
+/// highlight, or `null` for the authoritative (declared) one. The width
+/// follows the same rule: a destination is measured (terminal first, then
+/// `COLUMNS` from `environ`), while `null` renders the declarative
+/// `target_usage_width` without querying anything.
 fn contextHelpText(
     comptime NS: type,
     allocator: std.mem.Allocator,
     v: anytype,
     locale: *const I18n.Locale,
     file: ?std.Io.File,
+    environ: ?std.process.Environ,
     no_color: bool,
 ) HelpError!String {
     const chain = comptime (usageChain(NS, viewValueType(@TypeOf(v))) orelse
         @compileError("dap.usage: argument is not a command View of '" ++ NS.app_meta.name ++ "'"));
     var merged = try contextHelpData(NS, allocator, v);
     defer merged.deinit(allocator);
-    if (file) |f| merged.highlight = effectiveHighlight(merged.highlight, f, no_color);
+    if (file) |f| {
+        merged.highlight = effectiveHighlight(merged.highlight, f, no_color);
+        merged.width = effectiveWidth(merged.target_usage_width, f, environ);
+    }
     return renderHelpWithStyle(chain[0].app_meta.help_renderer.style, locale, allocator, &merged);
 }
 
@@ -2387,7 +2749,9 @@ fn suggestLoad(
         switch (which) {
             .long_flag => inline for (specs) |s| {
                 if (s.kind != .flag) continue;
-                if (suggestIsPrefix(body, s.long)) prefix_count += 1;
+                if (s.long) |l| {
+                    if (suggestIsPrefix(body, l)) prefix_count += 1;
+                }
             },
             .short_flag => {},
             .cmd => inline for (cmds) |c| {
@@ -2404,12 +2768,16 @@ fn suggestLoad(
         .long_flag => {
             inline for (specs) |s| {
                 if (s.kind != .flag) continue;
-                suggestConsider(&best, body, s.long, null, .flag, true, prefix_ok);
+                if (s.long) |l| {
+                    suggestConsider(&best, body, l, null, .flag, true, prefix_ok);
+                }
             }
             inline for (specs) |s| {
                 if (s.kind != .flag) continue;
                 if (s.short) |sh| {
-                    suggestConsider(&best, body, s.long, sh, .flag, body.len <= 2, prefix_ok);
+                    // A shortonly flag has no long spelling, so its own short
+                    // name is the whole identity the hint can show.
+                    suggestConsider(&best, body, s.long orelse sh, sh, .flag, body.len <= 2, prefix_ok);
                 }
             }
         },
@@ -2417,13 +2785,13 @@ fn suggestLoad(
             inline for (specs) |s| {
                 if (s.kind != .flag) continue;
                 if (s.short) |sh| {
-                    suggestConsider(&best, body, s.long, sh, .flag, body.len <= 2, prefix_ok);
+                    suggestConsider(&best, body, s.long orelse sh, sh, .flag, body.len <= 2, prefix_ok);
                 }
             }
             inline for (specs) |s| {
                 if (s.kind != .flag) continue;
-                if (s.long.len == 1) {
-                    suggestConsider(&best, body, s.long, null, .flag, true, prefix_ok);
+                if (s.long) |l| {
+                    if (l.len == 1) suggestConsider(&best, body, l, null, .flag, true, prefix_ok);
                 }
             }
         },
@@ -2511,6 +2879,16 @@ fn defaultKeys(
 
 pub fn generate(comptime app: App, comptime def: anytype) type {
     @setEvalBranchQuota(1_000_000);
+
+    // The renderer's own layout needs room for two readable columns; a page
+    // narrower than this is a declaration bug, not something to degrade.
+    comptime {
+        if (app.target_usage_width < 80) @compileError(std.fmt.comptimePrint(
+            "App.target_usage_width must be at least 80, got {d}",
+            .{app.target_usage_width},
+        ));
+    }
+
     const merged = withBuiltinHelp(def);
     const norm = normalizeRanked(merged, app._command_rank);
     const all_specs = norm.specs;
@@ -2858,6 +3236,10 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 .usage_alts = usage_alts,
                 .commands = cmd_infos,
                 .highlight = app.help_renderer.highlight,
+                // Deterministic for callers that render `HelpData` themselves:
+                // the declaration's target, with no terminal query anywhere.
+                .target_usage_width = app.target_usage_width,
+                .width = app.target_usage_width,
             };
         }
 
@@ -2871,19 +3253,28 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
         /// [`HelpError`]: an allocation failure or a translation key missing
         /// from the selected locale.
         pub fn helpText(allocator: std.mem.Allocator) HelpError!String {
+            const stdout = std.Io.File.stdout();
             return try helpTextWithStyle(
                 allocator,
                 null,
                 &default_locale,
-                effectiveHighlight(app.help_renderer.highlight, std.Io.File.stdout(), false),
+                effectiveHighlight(app.help_renderer.highlight, stdout, false),
+                effectiveWidth(app.target_usage_width, stdout, null),
             );
         }
 
         /// Render help with the configured highlight exactly as declared,
         /// ignoring terminal capability. Used by byte-level snapshots that must
-        /// not depend on where the process writes.
+        /// not depend on where the process writes. The width is exactly
+        /// `target_usage_width`: the OS is never queried.
         fn helpTextDeclared(allocator: std.mem.Allocator) HelpError!String {
-            return try helpTextWithStyle(allocator, null, &default_locale, app.help_renderer.highlight);
+            return try helpTextWithStyle(
+                allocator,
+                null,
+                &default_locale,
+                app.help_renderer.highlight,
+                app.target_usage_width,
+            );
         }
 
         /// Print the context-sensitive help of a parsed `View` to stdout: the
@@ -2916,6 +3307,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 view,
                 view.__i18n,
                 std.Io.File.stdout(),
+                null,
                 view.__no_color,
             );
             defer allocator.free(text);
@@ -3003,13 +3395,18 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
 
         /// Render one flag entry into `HelpData`, duplicating every string.
         fn fillFlag(allocator: std.mem.Allocator, comptime s: Spec) std.mem.Allocator.Error!HelpData.Flag {
-            const oname = try allocator.dupe(u8, s.long);
+            // A shortonly flag has no long spelling; the field name is what the
+            // default placeholder is derived from, so it takes the slot.
+            const oname = try allocator.dupe(u8, s.long orelse s.name);
             errdefer allocator.free(oname);
             const ohelp = try allocator.dupe(u8, s.help);
             errdefer allocator.free(ohelp);
             var oshort: ?String = null;
             errdefer if (oshort) |sh| allocator.free(sh);
             if (s.short) |sh| oshort = try allocator.dupe(u8, sh);
+            var oplaceholder: ?String = null;
+            errdefer if (oplaceholder) |p| allocator.free(p);
+            if (s.value_placeholder) |p| oplaceholder = try allocator.dupe(u8, p);
             var odefault: ?String = null;
             errdefer if (odefault) |dv| allocator.free(dv);
             odefault = try renderDefault(allocator, s);
@@ -3024,7 +3421,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             if (s.i18n) |k| oi18n = try allocator.dupe(u8, k);
             const ovalues = try fillValues(allocator, s);
             errdefer freeValues(allocator, ovalues);
-            return .{ .name = oname, .short = oshort, .help = ohelp, .default = odefault, .takes_value = s.vtype != bool, .alt = oalt, .alt_branch = obranch, .optional = s.optional, .i18n = oi18n, .values = ovalues };
+            return .{ .name = oname, .short = oshort, .shortonly = s.shortonly, .value_placeholder = oplaceholder, .help = ohelp, .default = odefault, .takes_value = s.vtype != bool, .alt = oalt, .alt_branch = obranch, .optional = s.optional, .i18n = oi18n, .values = ovalues };
         }
 
         /// Render one positional argument entry into `HelpData`.
@@ -3055,8 +3452,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 else if (@typeInfo(s.vtype) == .@"struct") blk: {
                     var tmp: s.vtype = d.get(s.vtype);
                     break :blk try tmp.encode(allocator);
-                } else
-                    try std.fmt.allocPrint(allocator, "{}", .{d.get(s.vtype)});
+                } else try std.fmt.allocPrint(allocator, "{}", .{d.get(s.vtype)});
                 if (rendered.len != 0) return rendered;
                 allocator.free(rendered);
                 return try allocator.dupe(u8, "\"\"");
@@ -3083,6 +3479,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             diag: ?*const Diag,
             view: anytype,
             locale: *const I18n.Locale,
+            environ: ?std.process.Environ,
             no_color: bool,
         ) noreturn {
             var buf: std.ArrayList(u8) = .empty;
@@ -3096,13 +3493,16 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 .compact => true,
                 .custom => false,
             };
+            // The failure page and the standalone lines share one width, taken
+            // from the destination they both write to.
+            const width = effectiveWidth(app.target_usage_width, std.Io.File.stderr(), environ);
             // The compact renderer folds the diagnostics into its view; any
             // other renderer (or a failed diagnostic build) prints them as
             // standalone lines so they are never lost.
             const standalone = !compact or error_text == null;
-            if (standalone) printDiagnosticsStandalone(allocator, diag, locale, no_color);
+            if (standalone) printDiagnosticsStandalone(allocator, diag, locale, width, no_color);
 
-            if (failureHelpText(allocator, view, if (compact) error_text else null, locale, no_color)) |text| {
+            if (failureHelpText(allocator, view, if (compact) error_text else null, locale, environ, no_color)) |text| {
                 defer allocator.free(text);
                 std.debug.print("{s}\n", .{text});
             } else |_| {
@@ -3120,12 +3520,14 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             view: anytype,
             error_text: ?String,
             locale: *const I18n.Locale,
+            environ: ?std.process.Environ,
             no_color: bool,
         ) HelpError!String {
             var data = try contextHelpData(@This(), allocator, view);
             defer data.deinit(allocator);
             data.error_text = error_text;
             data.highlight = effectiveHighlight(data.highlight, std.Io.File.stderr(), no_color);
+            data.width = effectiveWidth(data.target_usage_width, std.Io.File.stderr(), environ);
             return renderHelpWithStyle(app.help_renderer.style, locale, allocator, &data);
         }
 
@@ -3174,27 +3576,46 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
 
         /// Print one localized diagnostic line to stderr. A failed fill skips
         /// the line rather than losing the process.
-        fn printDiagLine(allocator: std.mem.Allocator, template: String, args: []const String) void {
+        fn printDiagLine(
+            allocator: std.mem.Allocator,
+            template: String,
+            args: []const String,
+            width: usize,
+        ) void {
             const line = fillTemplate(allocator, template, args) catch return;
             defer allocator.free(line);
-            std.debug.print("{s}\n", .{line});
+            printWrappedDiagLine(allocator, line, width);
+        }
+
+        /// Print one assembled diagnostic line, wrapped at `width` columns
+        /// with no indentation. A failed wrap falls back to the unwrapped line
+        /// so no diagnostic is ever lost.
+        fn printWrappedDiagLine(allocator: std.mem.Allocator, line: String, width: usize) void {
+            const wrapped = wrapPlainTextLine(allocator, line, width) catch {
+                std.debug.print("{s}\n", .{line});
+                return;
+            };
+            defer allocator.free(wrapped);
+            std.debug.print("{s}\n", .{wrapped});
         }
 
         /// Print the failure diagnostics as standalone stderr lines. Used as
         /// the fallback when the renderer is not the compact one (which folds
-        /// them into its view) or when rendering failed. The suggested
-        /// spelling is wrapped in the scheme's error color, downgraded to
-        /// `.flat` when stderr does not support ANSI escape codes.
+        /// them into its view) or when rendering failed. Each line wraps like
+        /// the failure page does. The suggested spelling is wrapped in the
+        /// scheme's error color, downgraded to `.flat` when stderr does not
+        /// support ANSI escape codes.
         fn printDiagnosticsStandalone(
             allocator: std.mem.Allocator,
             diag: ?*const Diag,
             locale: *const I18n.Locale,
+            width: usize,
             no_color: bool,
         ) void {
             const d = diag orelse return;
-            if (d.field) |f| printDiagLine(allocator, locale.diag.field_invalid, &.{f});
-            if (d.token) |t| printDiagLine(allocator, locale.diag.token_invalid, &.{t});
-            if (d.message) |m| printDiagLine(allocator, locale.diag.message, &.{m});
+            if (d.field) |f| printDiagLine(allocator, locale.diag.field_invalid, &.{f}, width);
+            if (d.token) |t| printDiagLine(allocator, locale.diag.token_invalid, &.{t}, width);
+            if (d.message) |m| printDiagLine(allocator, locale.diag.message, &.{m}, width);
             if (d.unknown) |u| {
                 const hl = HelpHighlight.resolve(effectiveHighlight(
                     app.help_renderer.highlight,
@@ -3204,9 +3625,24 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 const pre = hl.usage.error_msg;
                 const reset = if (pre.len > 0) hl.reset else "";
                 const sp = suggestSpelling(u);
-                const shown = std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ pre, sp.shown, reset }) catch return;
-                defer allocator.free(shown);
-                printDiagLine(allocator, locale.diag.did_you_mean, &.{ sp.dash, shown });
+                const plain = fillTemplate(allocator, locale.diag.did_you_mean, &.{ sp.dash, sp.shown }) catch return;
+                defer allocator.free(plain);
+                const wrapped = wrapPlainTextLine(allocator, plain, width) catch {
+                    std.debug.print("{s}\n", .{plain});
+                    return;
+                };
+                defer allocator.free(wrapped);
+                if (pre.len == 0) {
+                    std.debug.print("{s}\n", .{wrapped});
+                    return;
+                }
+                const at = std.mem.indexOf(u8, wrapped, sp.shown) orelse {
+                    std.debug.print("{s}\n", .{wrapped});
+                    return;
+                };
+                std.debug.print("{s}{s}{s}{s}{s}\n", .{
+                    wrapped[0..at], pre, sp.shown, reset, wrapped[at + sp.shown.len ..],
+                });
             }
         }
 
@@ -3225,18 +3661,21 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
         /// Fill the `HelpData` description of this declaration and render it with
         /// the app's configured renderer. The description is freed before
         /// returning; only the rendered string stays allocated. `error_text`,
-        /// when set, leads the compact view with the failure diagnostics, and
-        /// `highlight` is the scheme the destination actually supports.
+        /// when set, leads the compact view with the failure diagnostics,
+        /// `highlight` is the scheme and `width` the page width the destination
+        /// actually supports (`0` disables wrapping).
         fn helpTextWithStyle(
             allocator: std.mem.Allocator,
             error_text: ?String,
             locale: *const I18n.Locale,
             highlight: HelpRendererHighlight,
+            width: usize,
         ) HelpError!String {
             var data = try helpData(allocator);
             defer data.deinit(allocator);
             data.error_text = error_text;
             data.highlight = highlight;
+            data.width = width;
             return try renderHelpWithStyle(app.help_renderer.style, locale, allocator, &data);
         }
 
@@ -3288,7 +3727,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             // actually entered instead of the root.
             var failed: View = undefined;
             const result = parseInnerHelp(allocator, environ, locale, no_color, args, diag, false, null, &failed) catch {
-                printFailureExit(allocator, diag, &failed, locale, no_color);
+                printFailureExit(allocator, diag, &failed, locale, environ, no_color);
             };
 
             // HELP REQUESTED INTERCEPT: a requested help flag — at this level or
@@ -3303,6 +3742,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                     &result,
                     locale,
                     std.Io.File.stdout(),
+                    environ,
                     result.__no_color,
                 )) |text| {
                     defer allocator.free(text);
@@ -3659,6 +4099,7 @@ fn subApp(comptime parent: App, comptime c: CommandEntry) App {
         .name = if (parent.name.len == 0) c.name else parent.name ++ " " ++ c.name,
         .help = c.Cmd.cmd_meta.help,
         .i18n = c.Cmd.cmd_meta.i18n,
+        .target_usage_width = parent.target_usage_width,
         .help_renderer = parent.help_renderer,
         ._command_rank = c.rank,
     };
@@ -3717,8 +4158,14 @@ const Spec = struct {
     name: String,
     kind: Kind,
     vtype: type,
-    long: String,
+    /// Long wire name, or `null` when the flag has no long spelling (the
+    /// shortonly form) or this spec is an argument.
+    long: ?String,
     short: ?String,
+    /// Drop the long spelling: the flag is reachable only as `-<short>`.
+    shortonly: bool = false,
+    /// Overrides the value placeholder (the uppercased name) help prints.
+    value_placeholder: ?String = null,
     arg_name: ?String = null,
     required: bool,
     optional: bool = false,
@@ -3811,6 +4258,16 @@ fn declLong(comptime T: type, inst: T) ?String {
 
 fn declShort(comptime T: type, inst: T) ?String {
     if (@hasField(T, "short")) return inst.short;
+    return null;
+}
+
+fn declShortonly(comptime T: type, inst: T) bool {
+    if (@hasField(T, "shortonly")) return inst.shortonly;
+    return false;
+}
+
+fn declValuePlaceholder(comptime T: type, inst: T) ?String {
+    if (@hasField(T, "value_placeholder")) return inst.value_placeholder;
     return null;
 }
 
@@ -3977,20 +4434,24 @@ fn assignLongFlag(
     eqv: ?[]const u8,
 ) ParseError!bool {
     inline for (NS.specs, 0..) |s, si| {
-        if (s.kind == .flag and std.mem.eql(u8, s.long, name)) {
-            if (s.vtype == bool) {
-                try assignValue(s, NS.View, allocator, v, seen, si, eqv orelse "true", diag);
-            } else if (eqv) |iv| {
-                try assignValue(s, NS.View, allocator, v, seen, si, iv, diag);
-            } else {
-                if (i.* + 1 >= args.len) {
-                    if (diag) |d| d.token = args[i.*];
-                    return error.MissingValue;
+        if (s.kind == .flag) {
+            if (s.long) |l| {
+                if (std.mem.eql(u8, l, name)) {
+                    if (s.vtype == bool) {
+                        try assignValue(s, NS.View, allocator, v, seen, si, eqv orelse "true", diag);
+                    } else if (eqv) |iv| {
+                        try assignValue(s, NS.View, allocator, v, seen, si, iv, diag);
+                    } else {
+                        if (i.* + 1 >= args.len) {
+                            if (diag) |d| d.token = args[i.*];
+                            return error.MissingValue;
+                        }
+                        i.* += 1;
+                        try assignValue(s, NS.View, allocator, v, seen, si, args[i.*], diag);
+                    }
+                    return true;
                 }
-                i.* += 1;
-                try assignValue(s, NS.View, allocator, v, seen, si, args[i.*], diag);
             }
-            return true;
         }
     }
     return false;
@@ -4251,12 +4712,40 @@ fn specFromField(comptime f: Field) Spec {
     const env: ?String = if (defpair) |d| d.env else null;
     const vp: ?*const anyopaque = if (declValidation(T, inst)) |vf| fnToPtr(vf) else null;
 
+    const decl_long: ?String = if (K == .flag) declLong(T, inst) else null;
+    const decl_short: ?String = if (K == .flag) declShort(T, inst) else null;
+    const shortonly = K == .flag and declShortonly(T, inst);
+    const placeholder: ?String = if (K == .flag) declValuePlaceholder(T, inst) else null;
+
+    if (shortonly) {
+        if (decl_short == null) {
+            @compileError("shortonly flag '" ++ f.name ++ "' must declare a short name");
+        }
+        if (decl_long != null) {
+            @compileError("shortonly flag '" ++ f.name ++ "' must not declare a long name");
+        }
+    }
+    if (decl_short) |sh| {
+        if (sh.len != 1 or !std.ascii.isAlphanumeric(sh[0])) {
+            @compileError("short name of declaration field '" ++ f.name ++
+                "': must be exactly one ASCII letter or digit, got '" ++ sh ++ "'");
+        }
+    }
+    if (placeholder != null and bool_flag) {
+        @compileError("value_placeholder on bool flag '" ++ f.name ++ "': a bool flag takes no value");
+    }
+    // Both invariants a reader relies on: a shortonly flag has no long
+    // spelling, and every flag without one is shortonly.
+    const flag_long: ?String = if (K != .flag) null else if (shortonly) null else (decl_long orelse f.name);
+
     return .{
         .name = f.name,
         .kind = K,
         .vtype = V,
-        .long = if (K == .flag) (declLong(T, inst) orelse f.name) else f.name,
-        .short = if (K == .flag) declShort(T, inst) else null,
+        .long = flag_long,
+        .short = decl_short,
+        .shortonly = shortonly,
+        .value_placeholder = placeholder,
         .arg_name = if (K == .argument) declArgName(T, inst) else null,
         .required = (!bool_flag and !is_opt and direct == null and env == null),
         .optional = is_opt,
@@ -4451,6 +4940,8 @@ test "flag field defaults" {
     const o = Flag(u8){ .help = "x" };
     try std.testing.expect(o.long == null);
     try std.testing.expect(o.short == null);
+    try std.testing.expect(!o.shortonly);
+    try std.testing.expect(o.value_placeholder == null);
     try std.testing.expect(o.default == null);
     try std.testing.expect(o.validation == null);
     try std.testing.expect(o.i18n == null);
@@ -4664,7 +5155,7 @@ test "M1: normalize spec contents" {
     try std.testing.expectEqualStrings("builtin_help", specs[0].name);
     try std.testing.expect(specs[0].kind == .flag);
     try std.testing.expect(specs[0].vtype == bool);
-    try std.testing.expectEqualStrings("help", specs[0].long);
+    try std.testing.expectEqualStrings("help", specs[0].long.?);
     try std.testing.expectEqualStrings("h", specs[0].short.?);
     try std.testing.expect(!specs[0].required);
     try std.testing.expectEqual(false, specs[0].default.?.get(bool));
@@ -4675,7 +5166,7 @@ test "M1: normalize spec contents" {
     try std.testing.expectEqualStrings("login", specs[1].name);
     try std.testing.expect(specs[1].kind == .flag);
     try std.testing.expect(specs[1].vtype == []const u8);
-    try std.testing.expectEqualStrings("login", specs[1].long);
+    try std.testing.expectEqualStrings("login", specs[1].long.?);
     try std.testing.expectEqualStrings("l", specs[1].short.?);
     try std.testing.expect(!specs[1].required);
     try std.testing.expect(specs[1].default == null);
@@ -4694,7 +5185,7 @@ test "M1: normalize spec contents" {
 
     // dry_run: explicit long overrides verbatim field name.
     try std.testing.expectEqualStrings("dry_run", specs[4].name);
-    try std.testing.expectEqualStrings("dry-run", specs[4].long);
+    try std.testing.expectEqualStrings("dry-run", specs[4].long.?);
     try std.testing.expect(!specs[4].required);
     try std.testing.expectEqual(false, specs[4].default.?.get(bool));
 
@@ -5886,9 +6377,9 @@ test "M9: help text renders header, sections and arguments" {
         \\
         \\Flags:
         \\  -h, --help         Show context-sensitive help.
-        \\  -v, --verbose      Verbose output.
         \\      --dry-run      Dry run.
         \\  -P, --port=8080    Port.
+        \\  -v, --verbose      Verbose output.
         \\
         \\Server settings
         \\  --host=HOST    Host.
@@ -5968,7 +6459,7 @@ test "i18n: keyed rows resolve through the user map" {
     defer arena.deinit();
     var diag: Diag = .{};
     const v = try I18nResolve.parseInner(arena.allocator(), std.process.Environ.empty, &.{ "serve", "-h" }, &diag);
-    const sh = try contextHelpText(I18nResolve, arena.allocator(), &v, &locale, null, false);
+    const sh = try contextHelpText(I18nResolve, arena.allocator(), &v, &locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, sh, "Цель.") != null);
 }
 
@@ -6233,7 +6724,7 @@ test "i18n: help intercept and failure page use the selected locale" {
     const help_v = try CLI.parseInnerHelp(a, env, locale, false, &.{"-h"}, &diag, false, null, &help_out);
     try std.testing.expect(help_v.__i18n == locale);
     s6CapturedLocale = null;
-    _ = try contextHelpText(CLI, a, &help_v, help_v.__i18n, null, false);
+    _ = try contextHelpText(CLI, a, &help_v, help_v.__i18n, null, null, false);
     try std.testing.expect(s6CapturedLocale == locale);
 
     // The failure page receives the locale explicitly.
@@ -6245,7 +6736,7 @@ test "i18n: help intercept and failure page use the selected locale" {
     );
     try std.testing.expect(failed.__i18n == locale);
     s6CapturedLocale = null;
-    _ = try CLI.failureHelpText(a, &failed, null, locale, false);
+    _ = try CLI.failureHelpText(a, &failed, null, locale, null, false);
     try std.testing.expect(s6CapturedLocale == locale);
 }
 
@@ -6702,8 +7193,8 @@ test "M9: helpData.renderCompact matches the reference layout" {
         \\
         \\Flags:
         \\  -h, --help        Show context-sensitive help.
-        \\      --source=.    Source directory.
         \\  -l, --last        Show last modification.
+        \\      --source=.    Source directory.
         \\
         \\Group
         \\      --count=1    Number of items.
@@ -6771,8 +7262,8 @@ test "M9: renderCompact lists commands and marks required flags in usage" {
         \\
         \\Flags:
         \\  -h, --help             Show context-sensitive help.
-        \\  -n, --needed=NEEDED    Required.
         \\      --extra=3          Extra.
+        \\  -n, --needed=NEEDED    Required.
         \\
         \\Commands:
         \\  start    Start.
@@ -7633,9 +8124,9 @@ const M14SvcGolden =
     \\
     \\Flags:
     \\  -h, --help             Show context-sensitive help.
-    \\  -v, --verbose          Root verbose.
     \\      --config=CONFIG    Root config path.
     \\      --port=8080        Port.
+    \\  -v, --verbose          Root verbose.
     \\
     \\Server
     \\  --host=HOST      Root host.
@@ -7659,9 +8150,9 @@ const M14BuildGolden =
     \\
     \\Flags:
     \\  -h, --help             Show context-sensitive help.
-    \\  -v, --verbose          Root verbose.
     \\      --config=CONFIG    Root config path.
     \\      --port=8080        Port.
+    \\  -v, --verbose          Root verbose.
     \\
     \\Server
     \\  --host=HOST      Root host.
@@ -7694,7 +8185,7 @@ test "M14: root help stays root-scoped and byte-identical" {
     var diag: Diag = .{};
 
     const vroot = try m14Parse(&arena, &.{"-h"}, &diag);
-    const ctx = try contextHelpText(M14, arena.allocator(), &vroot, &M14.default_locale, null, false);
+    const ctx = try contextHelpText(M14, arena.allocator(), &vroot, &M14.default_locale, null, null, false);
     const root = try M14.helpTextDeclared(arena.allocator());
     try std.testing.expectEqualStrings(root, ctx);
 }
@@ -7715,7 +8206,7 @@ test "M14: a parse failure keeps the deepest entered command scope" {
     try std.testing.expect(mid._svc.?._build == null);
     try std.testing.expectEqualStrings(
         M14SvcGolden,
-        try contextHelpText(M14, arena.allocator(), &mid, &M14.default_locale, null, false),
+        try contextHelpText(M14, arena.allocator(), &mid, &M14.default_locale, null, null, false),
     );
 
     // `svc build` fails one level deeper (missing <target>): the chain must
@@ -7731,7 +8222,7 @@ test "M14: a parse failure keeps the deepest entered command scope" {
     try std.testing.expectEqualStrings("target", deep_diag.field.?);
     try std.testing.expectEqualStrings(
         M14BuildGolden,
-        try contextHelpText(M14, arena.allocator(), &deep, &M14.default_locale, null, false),
+        try contextHelpText(M14, arena.allocator(), &deep, &M14.default_locale, null, null, false),
     );
 
     // The compact failure view leads with the diagnostics.
@@ -7762,7 +8253,7 @@ test "M14: a root-level parse failure keeps the root page" {
     try std.testing.expect(partial._one == null);
     try std.testing.expectEqualStrings(
         try M14.helpTextDeclared(arena.allocator()),
-        try contextHelpText(M14, arena.allocator(), &partial, &M14.default_locale, null, false),
+        try contextHelpText(M14, arena.allocator(), &partial, &M14.default_locale, null, null, false),
     );
 }
 
@@ -7772,7 +8263,7 @@ test "M14: usage header reconstructs the command path" {
     var diag: Diag = .{};
 
     const v = try m14Parse(&arena, &.{ "svc", "-h" }, &diag);
-    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, false);
+    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, null, false);
     const first_line = h[0..std.mem.indexOfScalar(u8, h, '\n').?];
     try std.testing.expectEqualStrings(
         "Usage: m14 svc --config=CONFIG --host=HOST --token=TOKEN (--fast) <command> [flags]",
@@ -7786,7 +8277,7 @@ test "M14: flags accumulate from every ancestor level" {
     var diag: Diag = .{};
 
     const v = try m14Parse(&arena, &.{ "svc", "-h" }, &diag);
-    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, false);
+    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, null, false);
     try std.testing.expectEqualStrings(M14SvcGolden, h);
 
     // The merged scope lists the injected builtin help exactly once.
@@ -7802,12 +8293,12 @@ test "M14: arguments and next commands come from the deepest scope only" {
     var diag: Diag = .{};
 
     const vbuild = try m14Parse(&arena, &.{ "svc", "build", "-h" }, &diag);
-    const hbuild = try contextHelpText(M14, arena.allocator(), &vbuild, &M14.default_locale, null, false);
+    const hbuild = try contextHelpText(M14, arena.allocator(), &vbuild, &M14.default_locale, null, null, false);
     try std.testing.expectEqualStrings(M14BuildGolden, hbuild);
 
     // The `svc` scope lists `build` but neither sibling `one` nor `two`.
     const vsvc = try m14Parse(&arena, &.{ "svc", "-h" }, &diag);
-    const hsvc = try contextHelpText(M14, arena.allocator(), &vsvc, &M14.default_locale, null, false);
+    const hsvc = try contextHelpText(M14, arena.allocator(), &vsvc, &M14.default_locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, hsvc, "  build    ") != null);
     try std.testing.expect(std.mem.indexOf(u8, hsvc, "  one    ") == null);
     try std.testing.expect(std.mem.indexOf(u8, hsvc, "  two    ") == null);
@@ -7819,7 +8310,7 @@ test "M14: info shows the deepest command help" {
     var diag: Diag = .{};
 
     const v = try m14Parse(&arena, &.{ "svc", "build", "-h" }, &diag);
-    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, false);
+    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, h, "Build.") != null);
     try std.testing.expect(std.mem.indexOf(u8, h, "M14 root.") == null);
     try std.testing.expect(std.mem.indexOf(u8, h, "Service command.") == null);
@@ -7831,7 +8322,7 @@ test "M14: help token before the commands scopes to the deepest active command" 
     var diag: Diag = .{};
 
     const v = try m14Parse(&arena, &.{ "-h", "svc", "build" }, &diag);
-    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, false);
+    const h = try contextHelpText(M14, arena.allocator(), &v, &M14.default_locale, null, null, false);
     try std.testing.expectEqualStrings(M14BuildGolden, h);
 }
 
@@ -7844,7 +8335,7 @@ test "M14: merged help frees everything when an allocation fails" {
     const FailingAllocator = std.testing.FailingAllocator;
     const total = blk: {
         var probe = FailingAllocator.init(std.testing.allocator, .{});
-        const text = try contextHelpText(M14, probe.allocator(), &v, &M14.default_locale, null, false);
+        const text = try contextHelpText(M14, probe.allocator(), &v, &M14.default_locale, null, null, false);
         probe.allocator().free(text);
         break :blk probe.allocations;
     };
@@ -7852,7 +8343,7 @@ test "M14: merged help frees everything when an allocation fails" {
     var fi: usize = 0;
     while (fi <= total) : (fi += 1) {
         var fa = FailingAllocator.init(std.testing.allocator, .{ .fail_index = fi });
-        if (contextHelpText(M14, fa.allocator(), &v, &M14.default_locale, null, false)) |text| {
+        if (contextHelpText(M14, fa.allocator(), &v, &M14.default_locale, null, null, false)) |text| {
             fa.allocator().free(text);
         } else |e| {
             try std.testing.expectEqual(std.mem.Allocator.Error.OutOfMemory, e);
@@ -7878,15 +8369,15 @@ test "M14: usage of a sub-view merges the same scopes as the root view" {
 
     const vbuild = try m14Parse(&arena, &.{ "--config", "c", "--host", "h", "svc", "--token", "t", "build", "x" }, &diag);
     const build = vbuild._svc.?._build.?;
-    const from_sub = try contextHelpText(M14, arena.allocator(), &build, &M14.default_locale, null, false);
-    const from_root = try contextHelpText(M14, arena.allocator(), &vbuild, &M14.default_locale, null, false);
+    const from_sub = try contextHelpText(M14, arena.allocator(), &build, &M14.default_locale, null, null, false);
+    const from_root = try contextHelpText(M14, arena.allocator(), &vbuild, &M14.default_locale, null, null, false);
     try std.testing.expectEqualStrings(M14BuildGolden, from_sub);
     try std.testing.expectEqualStrings(from_root, from_sub);
 
     // A mid-level sub-view stops at its own level's scope.
     const vsvc = try m14Parse(&arena, &.{ "--config", "c", "--host", "h", "svc", "--token", "t" }, &diag);
     const svc = vsvc._svc.?;
-    const mid = try contextHelpText(M14, arena.allocator(), &svc, &M14.default_locale, null, false);
+    const mid = try contextHelpText(M14, arena.allocator(), &svc, &M14.default_locale, null, null, false);
     try std.testing.expectEqualStrings(M14SvcGolden, mid);
 }
 
@@ -7902,7 +8393,7 @@ test "M14: usage of a commandless view keeps its own scope" {
     defer arena.deinit();
     var diag: Diag = .{};
     const v = try C.parseInner(arena.allocator(), std.process.Environ.empty, &.{"p"}, &diag);
-    const ctx = try contextHelpText(C, arena.allocator(), &v, &C.default_locale, null, false);
+    const ctx = try contextHelpText(C, arena.allocator(), &v, &C.default_locale, null, null, false);
     const plain = try C.helpTextDeclared(arena.allocator());
     try std.testing.expectEqualStrings(plain, ctx);
 }
@@ -8026,7 +8517,7 @@ test "M14: sibling commands may reuse a flag spelling" {
     try std.testing.expectEqual(@as(u8, 77), two._two.?.same);
     try std.testing.expect(two._one == null);
 
-    const one_help = try contextHelpText(Siblings, arena.allocator(), &one, &Siblings.default_locale, null, false);
+    const one_help = try contextHelpText(Siblings, arena.allocator(), &one, &Siblings.default_locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, one_help, "One flag.") != null);
     try std.testing.expect(std.mem.indexOf(u8, one_help, "--same=11") != null);
     try std.testing.expect(std.mem.indexOf(u8, one_help, "--same=77") == null);
@@ -8058,11 +8549,11 @@ test "M14: unrelated subtrees may reuse a flag spelling" {
     try std.testing.expectEqual(@as(u8, 4), two._two.?.x);
     try std.testing.expect(two._one == null);
 
-    const deep_help = try contextHelpText(Siblings, arena.allocator(), &deep, &Siblings.default_locale, null, false);
+    const deep_help = try contextHelpText(Siblings, arena.allocator(), &deep, &Siblings.default_locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, deep_help, "--x=3") != null);
     try std.testing.expect(std.mem.indexOf(u8, deep_help, "--x=4") == null);
 
-    const two_help = try contextHelpText(Siblings, arena.allocator(), &two, &Siblings.default_locale, null, false);
+    const two_help = try contextHelpText(Siblings, arena.allocator(), &two, &Siblings.default_locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, two_help, "--x=4") != null);
     try std.testing.expect(std.mem.indexOf(u8, two_help, "--x=3") == null);
 }
@@ -9212,19 +9703,45 @@ test "M27: a flag default stays in the left column" {
     try expectM27Help(M27FlagDefault, expected);
 }
 
-test "M27: an overflowing left column continues at the help column" {
+test "M27: a wide left column moves the help column instead of wrapping it" {
+    // There is no cap on the left column: the help column follows the widest
+    // key, and the help wraps inside the remaining window.
     const expected =
         \\Usage: m27 --extended-color-format=EXTENDED-COLOR-FORMAT --extended-other-format=EXTENDED-OTHER-FORMAT [flags]
         \\
         \\Flags:
-        \\  -h, --help    Show context-sensitive help.
-        \\      --extended-color-format=EXTENDED-COLOR-FORMAT
-        \\                Color. Possible values: red, green, blue, alpha.
-        \\      --extended-other-format=EXTENDED-OTHER-FORMAT
-        \\                Possible values: red, green, blue, alpha.
+        \\  -h, --help                                           Show context-sensitive help.
+        \\      --extended-color-format=EXTENDED-COLOR-FORMAT    Color. Possible values: red, green, blue, alpha.
+        \\      --extended-other-format=EXTENDED-OTHER-FORMAT    Possible values: red, green, blue, alpha.
         \\
     ;
-    try expectM27Help(M27Overflow, expected);
+    var data = try M27Overflow.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    data.width = 140;
+    const text = try data.renderCompact(&M27Overflow.default_locale, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M27: a flag column over 38 percent stacks the section" {
+    const expected =
+        \\Usage: m27 --extended-color-format=EXTENDED-COLOR-FORMAT --extended-other-format=EXTENDED-OTHER-FORMAT [flags]
+        \\
+        \\Flags:
+        \\  -h, --help
+        \\          Show context-sensitive help.
+        \\      --extended-color-format=EXTENDED-COLOR-FORMAT
+        \\          Color. Possible values: red, green, blue, alpha.
+        \\      --extended-other-format=EXTENDED-OTHER-FORMAT
+        \\          Possible values: red, green, blue, alpha.
+        \\
+    ;
+    var data = try M27Overflow.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    data.width = 100;
+    const text = try data.renderCompact(&M27Overflow.default_locale, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
 }
 
 test "M27: Alt branch flags render their values in their tag sections" {
@@ -9491,6 +10008,70 @@ test "M29: effectiveHighlight reads a regular file as a non-ANSI destination" {
     }
 }
 
+test "M30: staticWidth clamps a measured width into [40, configured]" {
+    // No measurement: the declaration's own target stands.
+    try std.testing.expectEqual(@as(usize, 100), staticWidth(100, null));
+    try std.testing.expectEqual(@as(usize, 80), staticWidth(80, null));
+
+    // Inside the range: the terminal wins, since it is the real width.
+    try std.testing.expectEqual(@as(usize, 80), staticWidth(100, 80));
+    try std.testing.expectEqual(@as(usize, 100), staticWidth(100, 100));
+
+    // The ceiling is the declaration, never the terminal.
+    try std.testing.expectEqual(@as(usize, 100), staticWidth(100, 200));
+    try std.testing.expectEqual(@as(usize, 40), staticWidth(40, 200));
+
+    // The floor keeps the page readable on a tiny or zero reporting terminal.
+    try std.testing.expectEqual(@as(usize, 40), staticWidth(100, 40));
+    try std.testing.expectEqual(@as(usize, 40), staticWidth(100, 20));
+    try std.testing.expectEqual(@as(usize, 40), staticWidth(100, 0));
+}
+
+test "M30: parseColumns accepts only plain decimal column counts" {
+    try std.testing.expectEqual(@as(?usize, 120), parseColumns("120"));
+    try std.testing.expectEqual(@as(?usize, 40), parseColumns("40"));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns(""));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns("0"));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns("00"));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns(" 80"));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns("80 "));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns("wide"));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns("8_0"));
+    try std.testing.expectEqual(@as(?usize, null), parseColumns("-80"));
+}
+
+test "M30: columnsFromEnviron requires an environment" {
+    try std.testing.expectEqual(@as(?usize, null), columnsFromEnviron(null));
+}
+
+test "M30: columnsFromEnviron reads COLUMNS" {
+    if (comptime std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+
+    const present = [_][*:0]const u8{ "COLUMNS=120", "LANG=C" };
+    try std.testing.expectEqual(@as(?usize, 120), columnsFromEnviron(makeEnviron(&present)));
+
+    const missing = [_][*:0]const u8{"LANG=C"};
+    try std.testing.expectEqual(@as(?usize, null), columnsFromEnviron(makeEnviron(&missing)));
+
+    const garbage = [_][*:0]const u8{"COLUMNS=wide"};
+    try std.testing.expectEqual(@as(?usize, null), columnsFromEnviron(makeEnviron(&garbage)));
+
+    const zero = [_][*:0]const u8{"COLUMNS=0"};
+    try std.testing.expectEqual(@as(?usize, null), columnsFromEnviron(makeEnviron(&zero)));
+}
+
+test "M30: effectiveWidth falls back to the configured target" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "usage.txt", .{});
+    defer file.close(std.testing.io);
+
+    // A regular file has no width and there is no `environ`, so neither the
+    // terminal query nor `COLUMNS` answers: the declaration stands.
+    try std.testing.expectEqual(@as(usize, 100), effectiveWidth(100, file, null));
+    try std.testing.expectEqual(@as(usize, 80), effectiveWidth(80, file, null));
+}
+
 const M29Def = .{
     .verbose = Flag(bool){ .default = Default(bool){ .direct = false }, .help = "Verbose." },
     .run = Command(.{ .help = "Run." }, .{}),
@@ -9500,6 +10081,81 @@ const M29 = generate(
     App{ .name = "m29", .help = "M29.", .help_renderer = .{ .highlight = .{ .color = {} } } },
     M29Def,
 );
+
+const M30Def = .{
+    .verbose = Flag(bool){ .short = "v", .help = "Verbose." },
+    .run = Command(.{ .help = "Run." }, .{}),
+};
+
+/// 80 is the smallest legal target width; `subApp` must carry it into `run`.
+const M30 = generate(
+    App{ .name = "m30", .help = "M30.", .target_usage_width = 80 },
+    M30Def,
+);
+
+test "M30: a target width of 80 is legal" {
+    try std.testing.expect(@sizeOf(M30.View) > 0);
+    // A narrower target is rejected at compile time; enable to verify.
+    // const Bad = generate(App{ .name = "bad", .help = "", .target_usage_width = 79 }, M30Def);
+    if (false) {
+        _ = generate(App{ .name = "bad", .help = "", .target_usage_width = 79 }, M30Def);
+    }
+}
+
+test "M30: helpData seeds both width fields from the declaration target" {
+    var data = try M30.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 80), data.target_usage_width);
+    try std.testing.expectEqual(@as(usize, 80), data.width);
+}
+
+test "M30: emptyHelpData is unbounded" {
+    var data = emptyHelpData();
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), data.target_usage_width);
+    try std.testing.expectEqual(@as(usize, 0), data.width);
+}
+
+test "M30: absorbScope carries the deepest scope's width" {
+    var dst = emptyHelpData();
+    defer dst.deinit(std.testing.allocator);
+
+    var root = emptyHelpData();
+    defer root.deinit(std.testing.allocator);
+    root.target_usage_width = 80;
+    root.width = 80;
+    try absorbScope(std.testing.allocator, &dst, &root);
+    try std.testing.expectEqual(@as(usize, 80), dst.target_usage_width);
+    try std.testing.expectEqual(@as(usize, 80), dst.width);
+
+    var child = emptyHelpData();
+    defer child.deinit(std.testing.allocator);
+    child.target_usage_width = 80;
+    child.width = 47;
+    try absorbScope(std.testing.allocator, &dst, &child);
+    // A merged page must not fall back to the `0` of the empty accumulator.
+    try std.testing.expectEqual(@as(usize, 80), dst.target_usage_width);
+    try std.testing.expectEqual(@as(usize, 47), dst.width);
+}
+
+test "M30: deinit frees a declared value placeholder" {
+    var data = emptyHelpData();
+    const flags = try std.testing.allocator.alloc(HelpData.Flag, 1);
+    flags[0] = .{
+        .name = try std.testing.allocator.dupe(u8, "port"),
+        .short = null,
+        .shortonly = true,
+        .value_placeholder = try std.testing.allocator.dupe(u8, "PORT"),
+        .help = try std.testing.allocator.dupe(u8, "Port."),
+        .default = null,
+        .takes_value = true,
+    };
+    const groups = try std.testing.allocator.alloc(HelpData.FlagGroup, 1);
+    groups[0] = .{ .name = null, .flags = flags };
+    data.flag_groups = groups;
+    // `std.testing.allocator` fails the test on any leaked placeholder.
+    data.deinit(std.testing.allocator);
+}
 
 test "M29: parse records NO_COLOR on the View and every sub-view" {
     if (comptime std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
@@ -9575,11 +10231,11 @@ test "M29: a non-ANSI destination renders the merged page plain" {
     const v = try M29.parseInner(arena.allocator(), std.process.Environ.empty, &.{}, &diag);
 
     // `null` is the authoritative destination: the declared scheme renders.
-    const styled = try contextHelpText(M29, arena.allocator(), &v, &M29.default_locale, null, false);
+    const styled = try contextHelpText(M29, arena.allocator(), &v, &M29.default_locale, null, null, false);
     try std.testing.expect(std.mem.indexOf(u8, styled, "\x1b[") != null);
 
     // A regular file is not an ANSI terminal, so the page renders plain.
-    const piped = try contextHelpText(M29, arena.allocator(), &v, &M29.default_locale, file, false);
+    const piped = try contextHelpText(M29, arena.allocator(), &v, &M29.default_locale, file, null, false);
     try std.testing.expect(std.mem.indexOf(u8, piped, "\x1b[") == null);
     try std.testing.expect(std.mem.indexOf(u8, piped, "Usage: m29") != null);
     // Plain is not a different layout: it is byte-identical to the page a
@@ -9588,7 +10244,708 @@ test "M29: a non-ANSI destination renders the merged page plain" {
     var flat_diag: Diag = .{};
     const flat_view = try Flat.parseInner(arena.allocator(), std.process.Environ.empty, &.{}, &flat_diag);
     try std.testing.expectEqualStrings(
-        try contextHelpText(Flat, arena.allocator(), &flat_view, &Flat.default_locale, null, false),
+        try contextHelpText(Flat, arena.allocator(), &flat_view, &Flat.default_locale, null, null, false),
         piped,
     );
+}
+// M31: `shortonly` and `value_placeholder` on the declaration and the spec.
+const M31Def = .{
+    .count = Flag(u8){ .short = "C", .shortonly = true, .help = "How many." },
+    .quiet = Flag(bool){ .short = "q", .shortonly = true, .help = "Be quiet." },
+    .num = Flag(u32){ .long = "num", .short = "n", .value_placeholder = "N", .help = "A number." },
+    .level = Flag(u8){ .long = "level", .default = Default(u8){ .direct = 7 }, .value_placeholder = "LVL", .help = "A level." },
+};
+
+const M31 = generate(
+    App{
+        .name = "m31",
+        .help = "M31.",
+        .help_renderer = .{ .highlight = .{ .flat = {} } },
+    },
+    M31Def,
+);
+
+fn m31Spec(comptime name: String) Spec {
+    for (M31.specs) |s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
+    }
+    unreachable;
+}
+
+test "M31: specFromField records shortonly and the declared placeholder" {
+    const count = m31Spec("count");
+    try std.testing.expect(count.long == null);
+    try std.testing.expect(count.shortonly);
+    try std.testing.expectEqualStrings("C", count.short.?);
+    try std.testing.expect(count.value_placeholder == null);
+
+    const num = m31Spec("num");
+    try std.testing.expectEqualStrings("num", num.long.?);
+    try std.testing.expect(!num.shortonly);
+    try std.testing.expectEqualStrings("N", num.value_placeholder.?);
+}
+
+test "M31: a shortonly flag parses only as its short spelling" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var diag: Diag = .{};
+    var view = try M31.parseInner(allocator, std.process.Environ.empty, &.{ "-C", "3", "-q", "--num", "4" }, &diag);
+    defer M31.deinit(&view, allocator);
+    try std.testing.expectEqual(@as(u8, 3), view.count);
+    try std.testing.expect(view.quiet);
+
+    var bad_diag: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M31.parseInner(allocator, std.process.Environ.empty, &.{ "--count", "3" }, &bad_diag),
+    );
+    try std.testing.expectEqualStrings("--count", bad_diag.token.?);
+}
+
+test "M31: a dashed shortonly spelling suggests its short form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M31.parseInner(arena.allocator(), std.process.Environ.empty, &.{"--C"}, &diag),
+    );
+    switch (diag.unknown.?) {
+        .flag => |s| {
+            try std.testing.expectEqualStrings("C", s.name);
+            try std.testing.expectEqualStrings("C", s.short.?);
+        },
+        .cmd => return error.TestUnexpectedResult,
+    }
+}
+
+test "M31: help renders the short key and the declared placeholder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text = try M31.helpTextDeclared(arena.allocator());
+
+    // Usage pattern: a shortonly value flag renders `-C=PLACEHOLDER`, a
+    // shortonly bool `[-q]`, and the long flags keep their own form.
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        text,
+        "Usage: m31 -C=COUNT [-q] --num=N [flags]\n",
+    ) != null);
+
+    // The flag section key drops the separator and the filler for a shortonly
+    // flag, and the declared placeholder (or the default) wins.
+    try std.testing.expect(std.mem.indexOf(u8, text, "  -C=COUNT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  -q ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "-n, --num=N") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "--level=7") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "--count") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "LVL") == null);
+}
+
+test "M31: shortonly needs a short and no long" {
+    if (false) {
+        const Bad = .{
+            .a = Flag(u8){ .shortonly = true },
+        };
+        comptime _ = normalize(Bad);
+    }
+    if (false) {
+        const Bad = .{
+            .a = Flag(u8){ .long = "a", .short = "a", .shortonly = true },
+        };
+        comptime _ = normalize(Bad);
+    }
+}
+
+test "M31: a short name must be one ASCII letter or digit" {
+    if (false) {
+        const Bad = .{
+            .a = Flag(u8){ .short = "ab" },
+        };
+        comptime _ = normalize(Bad);
+    }
+    if (false) {
+        const Bad = .{
+            .a = Flag(u8){ .short = "-" },
+        };
+        comptime _ = normalize(Bad);
+    }
+    if (false) {
+        const Bad = .{
+            .a = Flag(u8){ .short = " " },
+        };
+        comptime _ = normalize(Bad);
+    }
+    // A digit is legal, so the `-1` / `-2` Alt branches keep compiling.
+    const Digits = .{
+        .mode = Alt(.{ .one = .{ .x = Flag(bool){ .short = "1" } }, .two = .{ .y = Flag(bool){ .short = "2" } } }),
+    };
+    const DigitCLI = generate(App{ .name = "digits", .help = "Digits." }, Digits);
+    try std.testing.expect(DigitCLI.specs.len == 3);
+}
+
+test "M31: a value placeholder on a bool flag is a compile error" {
+    if (false) {
+        const Bad = .{
+            .a = Flag(bool){ .value_placeholder = "X" },
+        };
+        comptime _ = normalize(Bad);
+    }
+}
+
+// M32: compact-renderer geometry: visual widths, the per-section help column,
+// the stacked fallback, wrapping, CJK break points, the value block, and the
+// unbounded `width == 0` layout.
+
+const M32Flat = App{
+    .name = "m32",
+    .help = "",
+    .help_renderer = .{ .highlight = .{ .flat = {} } },
+};
+
+const M32Wrap = generate(M32Flat, .{
+    .verbose = Flag(bool){ .short = "v", .help = "Very verbose output for debugging a stubborn failure." },
+});
+
+fn renderM32(comptime C: type, width: usize) HelpError!String {
+    var data = try C.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    data.width = width;
+    return data.renderCompact(&C.default_locale, std.testing.allocator);
+}
+
+test "M32: a section wraps its help at the shared help column" {
+    const expected =
+        \\Usage: m32 [--verbose] [flags]
+        \\
+        \\Flags:
+        \\  -h, --help       Show context-sensitive help.
+        \\  -v, --verbose    Very verbose output for debugging a stubborn
+        \\                   failure.
+        \\
+    ;
+    const text = try renderM32(M32Wrap, 70);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M32: a wide page keeps every help row on one line" {
+    const expected =
+        \\Usage: m32 [--verbose] [flags]
+        \\
+        \\Flags:
+        \\  -h, --help       Show context-sensitive help.
+        \\  -v, --verbose    Very verbose output for debugging a stubborn failure.
+        \\
+    ;
+    const text = try renderM32(M32Wrap, 100);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M32: width 0 renders the unbounded layout" {
+    const wide = try renderM32(M32Wrap, 100);
+    defer std.testing.allocator.free(wide);
+    const unbounded = try renderM32(M32Wrap, 0);
+    defer std.testing.allocator.free(unbounded);
+    try std.testing.expectEqualStrings(wide, unbounded);
+}
+
+const M32Stack = generate(M32Flat, .{
+    .verbose = Flag(bool){ .short = "v", .help = "Very verbose output for debugging." },
+    .configuration = Flag(String){ .long = "long-option", .help = "Long option." },
+});
+
+test "M32: a narrow page stacks a flag section as a whole" {
+    const expected =
+        \\Usage: m32 [--verbose] --long-option=LONG-OPTION [flags]
+        \\
+        \\Flags:
+        \\  -h, --help
+        \\          Show context-sensitive help.
+        \\      --long-option=LONG-OPTION
+        \\          Long option.
+        \\  -v, --verbose
+        \\          Very verbose output for
+        \\          debugging.
+        \\
+    ;
+    const text = try renderM32(M32Stack, 40);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M32: width 60 stacks and width 61 does not" {
+    const narrow = try renderM32(M32Wrap, 60);
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expectEqualStrings("  -h, --help", lineContaining(narrow, "-h, --help"));
+    try std.testing.expectEqualStrings("          Show context-sensitive help.", lineContaining(narrow, "Show context"));
+
+    const wide = try renderM32(M32Wrap, 61);
+    defer std.testing.allocator.free(wide);
+    try std.testing.expectEqualStrings(
+        "  -h, --help       Show context-sensitive help.",
+        lineContaining(wide, "-h, --help"),
+    );
+}
+
+test "M32: a key wider than the page still prints whole" {
+    const expected =
+        \\Usage: m32 [--verbose] --long-option=LONG-OPTION [flags]
+        \\
+        \\Flags:
+        \\  -h, --help
+        \\          Show
+        \\          context-sensitive
+        \\          help.
+        \\      --long-option=LONG-OPTION
+        \\          Long
+        \\          option.
+        \\  -v, --verbose
+        \\          Very
+        \\          verbose
+        \\          output for
+        \\          debugging.
+        \\
+    ;
+    const text = try renderM32(M32Stack, 20);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M32: a hard newline indents the continuation" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    const parts = [_]HelpSegment{.{ .text = "one\ntwo three", .style = .plain }};
+    try appendWrappedSegments(
+        &out,
+        std.testing.allocator,
+        arena_state.allocator(),
+        HelpHighlight.resolve(.{ .flat = {} }),
+        4,
+        6,
+        &parts,
+    );
+    try std.testing.expectEqualStrings("one\n    two\n    three", out.items);
+}
+
+test "M32: CJK punctuation ends a word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+
+    // `。` is a break opportunity with no separator width; the word before it
+    // stays attached to its own punctuation.
+    const parts = [_]HelpSegment{.{ .text = "日本語です。次", .style = .plain }};
+    try appendWrappedSegments(
+        &out,
+        std.testing.allocator,
+        arena_state.allocator(),
+        HelpHighlight.resolve(.{ .flat = {} }),
+        0,
+        8,
+        &parts,
+    );
+    try std.testing.expectEqualStrings("日本語です。\n次", out.items);
+}
+
+test "M32: the app description wraps at column zero" {
+    const Info = generate(
+        App{
+            .name = "m32",
+            .help = "A very long description that needs wrapping at narrow width.",
+            .help_renderer = .{ .highlight = .{ .flat = {} } },
+        },
+        .{ .verbose = Flag(bool){ .short = "v" } },
+    );
+    const expected =
+        \\Usage: m32 [--verbose] [flags]
+        \\
+        \\A very long description that needs
+        \\wrapping at narrow width.
+        \\
+        \\Flags:
+        \\  -h, --help
+        \\          Show context-sensitive help.
+        \\  -v, --verbose
+        \\
+    ;
+    const text = try renderM32(Info, 40);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M32: the error block wraps with the same width" {
+    var data = try M32Wrap.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    data.width = 40;
+    data.error_text = "The quick brown fox jumps over the lazy dog and keeps running.";
+    const text = try data.renderCompact(&M32Wrap.default_locale, std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        text,
+        "The quick brown fox jumps over the lazy\ndog and keeps running.\nUsage: m32 [--verbose] [flags]\n",
+    ));
+}
+
+test "M32: a plain diagnostic line wraps at the page width" {
+    const wrapped = try wrapPlainTextLine(
+        std.testing.allocator,
+        "The quick brown fox jumps over the lazy dog",
+        20,
+    );
+    defer std.testing.allocator.free(wrapped);
+    try std.testing.expectEqualStrings("The quick brown fox\njumps over the lazy\ndog", wrapped);
+}
+
+test "M32: width 0 leaves a diagnostic line unwrapped" {
+    const line = "The quick brown fox jumps over the lazy dog";
+    const wrapped = try wrapPlainTextLine(std.testing.allocator, line, 0);
+    defer std.testing.allocator.free(wrapped);
+    try std.testing.expectEqualStrings(line, wrapped);
+}
+
+test "M32: an argument section keeps a window floor of 12" {
+    const Args = generate(M32Flat, .{
+        .target = Argument(String){ .name = "a-very-long-name", .help = "one two three four" },
+    });
+    const text = try renderM32(Args, 30);
+    defer std.testing.allocator.free(text);
+    // The help column is 24, leaving less than the floor; the floor keeps
+    // `one two` on the first line instead of breaking after `one`.
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        text,
+        "  <a-very-long-name>    one two\n                        three four\n",
+    ) != null);
+}
+
+const M32Mode = Enumeration(.{
+    .fast = Enum{ .help = .{ .text = "This mode is the fastest of all the modes available." } },
+    .slow = Enum{ .help = .{ .text = "Slow." } },
+    .other = Enum{},
+    .extra = Enum{},
+    .last = Enum{},
+});
+
+test "M32: a branch help wraps from its own column" {
+    const Values = generate(M32Flat, .{
+        .target = Argument(M32Mode){ .name = "mode", .help = "Mode." },
+    });
+    const expected =
+        \\Usage: m32 <mode> [flags]
+        \\
+        \\Arguments:
+        \\  <mode>    Mode.
+        \\              Possible values:
+        \\                fast   - This mode is
+        \\                         the fastest of
+        \\                         all the modes
+        \\                         available.
+        \\                slow   - Slow.
+        \\                other
+        \\                extra
+        \\                last
+        \\
+        \\Flags:
+        \\  -h, --help
+        \\          Show context-sensitive help.
+        \\
+    ;
+    const text = try renderM32(Values, 40);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+/// The line of `text` that contains the first occurrence of `needle`, without
+/// its newline. Empty when the needle is absent.
+fn lineContaining(text: []const u8, needle: []const u8) []const u8 {
+    const at = std.mem.indexOf(u8, text, needle) orelse return "";
+    const start = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |nl| nl + 1 else 0;
+    const end = std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len;
+    return text[start..end];
+}
+
+/// The widest line of `text`, measured in terminal columns.
+fn maxLineWidth(text: []const u8) usize {
+    var widest: usize = 0;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| widest = @max(widest, width_mod.visualWidth(line));
+    return widest;
+}
+
+const M32Long = generate(M32Flat, .{
+    .verbose = Flag(bool){
+        .short = "v",
+        .help = "Print every diagnostic message, including the ones that are normally suppressed.",
+    },
+});
+
+test "M32: an 80-column page wraps where a 100-column one does not" {
+    const narrow = try renderM32(M32Long, 80);
+    defer std.testing.allocator.free(narrow);
+    const wide = try renderM32(M32Long, 100);
+    defer std.testing.allocator.free(wide);
+
+    // The help window at 100 is 81 columns, exactly the width of the sentence.
+    try std.testing.expectEqualStrings(
+        "  -v, --verbose    Print every diagnostic message, including the ones that are normally suppressed.",
+        lineContaining(wide, "normally"),
+    );
+    // At 80 the window is 61, so the last two words move to a continuation
+    // line indented to the shared help column (19).
+    try std.testing.expectEqualStrings(
+        "                   normally suppressed.",
+        lineContaining(narrow, "normally"),
+    );
+    try std.testing.expect(maxLineWidth(narrow) <= 80);
+}
+
+test "M32: every page keeps its lines inside the requested width" {
+    // 40, 80 and 100 are the widths the design promises; none of them may
+    // overflow a line.
+    for ([_]usize{ 40, 80, 100 }) |width| {
+        const text = try renderM32(M32Wrap, width);
+        defer std.testing.allocator.free(text);
+        try std.testing.expect(maxLineWidth(text) <= width);
+    }
+    // The stacked form wraps at the same fixed offset; only the usage header
+    // is exempt, because it is never wrapped.
+    const stacked = try renderM32(M32Stack, 40);
+    defer std.testing.allocator.free(stacked);
+    var lines = std.mem.splitScalar(u8, stacked, '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (first) {
+            first = false;
+            continue;
+        }
+        try std.testing.expect(width_mod.visualWidth(line) <= 40);
+    }
+}
+
+const M32Url = generate(M32Flat, .{
+    .source = Flag(String){
+        .long = "source",
+        .help = "See https://example.com/a/very/long/path/that/never/breaks for details.",
+    },
+});
+
+test "M32: a word wider than the window prints whole" {
+    const text = try renderM32(M32Url, 40);
+    defer std.testing.allocator.free(text);
+
+    // The URL is 51 columns against a 19-column window: it is neither broken
+    // nor truncated, and the following word starts a new line.
+    // The key is 15 wide, which leaves a 19-column window: too narrow, so the
+    // section stacks and the window starts at the fixed offset 10.
+    try std.testing.expectEqualStrings(
+        "          https://example.com/a/very/long/path/that/never/breaks",
+        lineContaining(text, "https://"),
+    );
+    try std.testing.expectEqualStrings("          for details.", lineContaining(text, "for details"));
+}
+
+const M32Bare = generate(M32Flat, .{
+    .bare = Group(.{
+        .quiet = Flag(bool){ .short = "q" },
+        .silent = Flag(bool){ .short = "s" },
+    }, "Bare"),
+});
+
+test "M32: a flag section without help keeps the two-column form" {
+    const text = try renderM32(M32Bare, 100);
+    defer std.testing.allocator.free(text);
+
+    // No row carries right-hand content, so no row grows a second line and no
+    // row is padded: the stacked form needs something to stack.
+    try std.testing.expectEqualStrings("  -q, --quiet", lineContaining(text, "-q, --quiet"));
+    try std.testing.expectEqualStrings("  -s, --silent", lineContaining(text, "-s, --silent"));
+    try std.testing.expectEqualStrings("Bare", lineContaining(text, "Bare"));
+}
+
+const M32Edge38 = generate(M32Flat, .{
+    .wide = Flag(bool){ .long = "left-column-width-exactly-38", .help = "Edge." },
+});
+
+const M32Edge39 = generate(M32Flat, .{
+    .wide = Flag(bool){ .long = "left-column-width-exactly-38x", .help = "Edge." },
+});
+
+test "M32: a flag column of exactly 38 percent stays two-column" {
+    const at_38 = try renderM32(M32Edge38, 100);
+    defer std.testing.allocator.free(at_38);
+    try std.testing.expectEqualStrings(
+        "      --left-column-width-exactly-38    Edge.",
+        lineContaining(at_38, "      --left-column-width-exactly-38"),
+    );
+
+    const at_39 = try renderM32(M32Edge39, 100);
+    defer std.testing.allocator.free(at_39);
+    try std.testing.expectEqualStrings(
+        "      --left-column-width-exactly-38x",
+        lineContaining(at_39, "      --left-column-width-exactly-38x"),
+    );
+    try std.testing.expectEqualStrings("          Edge.", lineContaining(at_39, "Edge."));
+}
+
+test "M32: a wide argument key never stacks" {
+    const Args = generate(M32Flat, .{
+        .target = Argument(String){
+            .name = "a-positional-name-that-is-very-wide",
+            .help = "one two three four",
+        },
+    });
+    const text = try renderM32(Args, 100);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "  <a-positional-name-that-is-very-wide>    one two three four",
+        lineContaining(text, "  <a-positional-name-that-is-very-wide>"),
+    );
+    try std.testing.expectEqualStrings("  -h, --help    Show context-sensitive help.", lineContaining(text, "-h, --help"));
+}
+
+test "M32: a destination takes its width from COLUMNS" {
+    if (comptime std.process.Environ.Block != std.process.Environ.PosixBlock) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "usage.txt", .{});
+    defer file.close(std.testing.io);
+
+    var diag: Diag = .{};
+    const v = try M32Long.parseInner(arena.allocator(), std.process.Environ.empty, &.{}, &diag);
+
+    const envp = [_][*:0]const u8{"COLUMNS=80"};
+    const environ = makeEnviron(&envp);
+
+    // A regular file has no terminal width, so `COLUMNS` decides.
+    const narrow = try contextHelpText(M32Long, arena.allocator(), &v, &M32Long.default_locale, file, environ, false);
+    const expected = try renderM32(M32Long, 80);
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, narrow);
+
+    // Without a destination the page is declarative: `COLUMNS` is ignored and
+    // the declaration's own target stands.
+    const declared = try contextHelpText(M32Long, arena.allocator(), &v, &M32Long.default_locale, null, environ, false);
+    const wide = try renderM32(M32Long, 100);
+    defer std.testing.allocator.free(wide);
+    try std.testing.expectEqualStrings(wide, declared);
+}
+
+test "M32: helpText never consults COLUMNS" {
+    // `helpText` receives no `Init`, so its only width source is the
+    // declaration, clamped by a measured stdout.
+    const text = try M32Long.helpText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+
+    const width = effectiveWidth(M32Flat.target_usage_width, std.Io.File.stdout(), null);
+    const expected = try renderM32(M32Long, width);
+    defer std.testing.allocator.free(expected);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+// M33: flag-row ordering: the `help` family first, the `version` family
+// second, then everything else by lowercased long name (or the lowercased
+// short name of a `shortonly` flag), stable on ties. Usage headers, argument
+// sections and command sections keep declaration order.
+const M33Def = .{
+    .zeta = Flag(bool){ .help = "Zeta." },
+    .verbose = Flag(bool){ .short = "v", .help = "Verbose." },
+    .version = Flag(bool){ .help = "Version." },
+    .Alpha = Flag(bool){ .help = "Alpha." },
+};
+
+const M33 = generate(
+    App{ .name = "m33", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    M33Def,
+);
+
+test "M33: help and version lead, the rest sort by lowercased name" {
+    const expected =
+        \\Usage: m33 [--zeta] [--verbose] [--version] [--Alpha] [flags]
+        \\
+        \\Flags:
+        \\  -h, --help       Show context-sensitive help.
+        \\      --version    Version.
+        \\      --Alpha      Alpha.
+        \\  -v, --verbose    Verbose.
+        \\      --zeta       Zeta.
+        \\
+    ;
+    const text = try M33.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+const M33Short = generate(
+    App{ .name = "m33", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .delta = Flag(bool){ .help = "Delta." },
+        .count = Flag(u8){ .short = "C", .shortonly = true, .help = "How many." },
+        .alpha = Flag(bool){ .help = "Alpha." },
+    },
+);
+
+test "M33: a shortonly row sorts by its lowercased short name" {
+    const expected =
+        \\Usage: m33 [--delta] -C=COUNT [--alpha] [flags]
+        \\
+        \\Flags:
+        \\  -h, --help     Show context-sensitive help.
+        \\      --alpha    Alpha.
+        \\  -C=COUNT       How many.
+        \\      --delta    Delta.
+        \\
+    ;
+    const text = try M33Short.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+const M33Tie = generate(
+    App{ .name = "m33", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .c = Flag(bool){ .long = "c", .help = "Long c." },
+        .cshort = Flag(bool){ .short = "c", .shortonly = true, .help = "Short c." },
+    },
+);
+
+test "M33: a tie keeps declaration order" {
+    const expected =
+        \\Usage: m33 [--c] [-c] [flags]
+        \\
+        \\Flags:
+        \\  -h, --help    Show context-sensitive help.
+        \\      --c       Long c.
+        \\  -c            Short c.
+        \\
+    ;
+    const text = try M33Tie.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+const M33Cmd = generate(
+    App{ .name = "m33", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .zeta = Command(.{ .help = "Zeta." }, .{}),
+        .alpha = Command(.{ .help = "Alpha." }, .{}),
+    },
+);
+
+test "M33: command sections keep declaration order" {
+    const text = try M33Cmd.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    const zeta = std.mem.indexOf(u8, text, "  zeta").?;
+    const alpha = std.mem.indexOf(u8, text, "  alpha").?;
+    try std.testing.expect(zeta < alpha);
 }
