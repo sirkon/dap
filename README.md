@@ -266,6 +266,9 @@ A `shortonly` flag requires a one-byte `short` from `[0-9A-Za-z]`, forbids an ex
 completion as `-C` only. A `value_placeholder` overrides the uppercased-name placeholder; a direct default still wins
 in the flag section.
 
+Boolean short flags combine POSIX-style, so `-rvf` is `-r -v -f`. A flag that takes a value never joins a combination
+(`-vj` fails without consuming the next token), and a single flag keeps its own spelling (`-v=true`, `-C=3`).
+
 The compact page targets `App.target_usage_width` (default 100, minimum 80) and narrows itself to the real terminal
 width, never below 40 columns. Help text wraps inside a per-section column, a flag section falls back to a stacked
 layout when the page is at most 60 columns wide or its flag column takes more than 38% of the page, and widths are
@@ -278,7 +281,7 @@ Everything below is specified in detail in [AGENTS-SDK.md](./AGENTS-SDK.md).
 
 | Capability          | What you get                                                                                                             | Reference                                                  |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| Flags and arguments | `Flag(T)` and `Argument(T)`, verbatim wire names, short aliases, `shortonly` flags, custom value placeholders             | [§3.1–3.3](./AGENTS-SDK.md#31-names-and-requirements)      |
+| Flags and arguments | `Flag(T)` and `Argument(T)`, verbatim wire names, short aliases, combined boolean shorts, `shortonly` flags, custom value placeholders | [§3.1–3.3](./AGENTS-SDK.md#31-names-and-requirements)      |
 | Defaults            | environment fallback, direct defaults, `dap.defaultValue`; precedence `argv > env > direct > zero`                       | [§3.4](./AGENTS-SDK.md#34-defaultt-and-defaultvalue)       |
 | Optional flags      | `?T` view fields so "absent" differs from zero; no defaults, no optional arguments                                       | [§3.5](./AGENTS-SDK.md#35-optional-flags)                  |
 | Help grouping       | `Group` sections and headings, flat view fields                                                                          | [§3.6](./AGENTS-SDK.md#36-groupdef-name)                   |

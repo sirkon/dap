@@ -122,6 +122,10 @@ pub fn Flag(comptime T: type) type
 
 A non-boolean flag consumes one value. A boolean flag consumes no value.
 
+Boolean short flags combine POSIX-style: `-rvf` is `-r -v -f`, repeats included (`-vv`). Every letter must resolve to a
+boolean flag, so a value-taking letter (`-vj`) or a `=value` suffix (`-rv=true`) is a `MissingValue` failure and the next
+token is never consumed. A single flag keeps its own forms (`-v`, `-v=true`, `-C 3`, `-C=3`).
+
 `T` may be a mutable slice `[]E` of a supported element type, which makes the flag **variadic**: it accumulates one
 element per occurrence (`--n 1 --n 2`, `-n 1 -n 2`, `--n=1 --n=2` and any mix append to the same field in wire order),
 while a repeated non-list flag keeps the last value. A list flag always consumes a value, `[]bool` included, so `--n` at
@@ -500,6 +504,9 @@ Parsing rules:
 - A variadic argument is greedy: every bare token from its slot on appends one element, and an interleaved flag does not
   end the list (`app a --verbose b` yields `{a, b}`). It is always the last argument (§3.3).
 - A non-boolean flag without a value is a `MissingValue` failure.
+- Boolean short flags combine: `-rvf` equals `-r -v -f`, including repeats (`-vv`) and flag letters inherited from an
+  ancestor level. A combination never takes a value, so a non-boolean letter (`-vj`) or a `=value` suffix (`-rv=true`)
+  is a `MissingValue` failure and the next token is never consumed.
 - An unmatched long or short token is an `UnknownFlag` failure. It is first retried against ancestor levels.
 - A positional token with no free slot is a `TooManyArguments` failure.
 - A required flag or argument that never appears is a `MissingRequired` failure.
@@ -531,12 +538,17 @@ primitive; `Builder.locale` cannot return it).
 
 `Diag` records details of the most recent failed parse:
 
-| Field     | Meaning                                                                    | Ownership                      |
-| --------- | -------------------------------------------------------------------------- | ------------------------------ |
-| `field`   | Declaration field that failed.                                             | Borrowed.                      |
-| `token`   | Offending argv token.                                                      | Borrowed.                      |
-| `message` | Validation message.                                                        | Allocated; free with `deinit`. |
-| `unknown` | Closest candidate when the token looked like a misspelled flag or command. | Borrowed.                      |
+| Field           | Meaning                                              | Ownership                      |
+| --------------- | ---------------------------------------------------- | ------------------------------ |
+| `field`         | Declaration field that failed.                       | Borrowed.                      |
+| `token`         | Offending argv token.                                | Borrowed.                      |
+| `short`         | Letter of a combined short token that failed.        | Borrowed.                      |
+| `cluster_value` | The token was a short combination carrying `=value`. | Value.                         |
+| `message`       | Validation message.                                  | Allocated; free with `deinit`. |
+| `unknown`       | Closest candidate for a misspelled flag or command.  | Borrowed.                      |
+
+`short` is `null` when the offending cluster letter is not printable ASCII; `token` still carries the whole token.
+`cluster_value` marks a combination that carried `=value`, which a combination cannot do.
 
 ```zig
 var diag: dap.Diag = .{};
@@ -546,6 +558,9 @@ defer diag.deinit(allocator); // frees only `message`
 `unknown` is a `?Suggest`, a union of `flag` and `cmd` variants. Each `SuggestValid` carries `name`, optional `short`,
 `kind`, Levenshtein `distance` and a `reason` (`edit` or `prefix`). Its strings are borrowed from the declaration and
 remain valid after `parse`. Diagnostics include the suggestion automatically.
+
+A syntax error inside a combined short token reports `short` or `cluster_value` and leaves `unknown` null: the failure
+page prints one cluster line instead of the field/token lines, while `field` and `token` stay populated as data.
 
 `parse` never returns a usage error to the caller; it reports and exits. Applications that need different error handling
 should drive their own UI from `helpData`, because the internal parse pipeline is not public.
@@ -893,6 +908,7 @@ pub const I18n = struct {
         };
         pub const Diag = struct {
             field_invalid: String, token_invalid: String, message: String, did_you_mean: String,
+            cluster_invalid: String, cluster_value: String,
         };
 
         meta: Meta,
@@ -946,9 +962,9 @@ pub const I18n = struct {
 - The prefilled set is `ru`, `zh`, `es`, `it`, `fr`, `de`, `ko`, `ja`. Tags are the caller's choice: the Japanese
   template is `ja` but is normally appended as `ja_JP` (and optionally also `ja`). `Meta` supplies headings,
   placeholders and the `possible_values`/`default_value` labels (each includes its own trailing space), `Builtin` only
-  the `builtin_help` pair, and `Diag` the four diagnostic templates (one `{s}` for `field_invalid`, `token_invalid` and
-  `message`; two for `did_you_mean`). `Locale.validate` requires every `Meta` and `Builtin` field to be non-empty, so a
-  user-written locale literal must supply the two new `Meta` fields.
+  the `builtin_help` pair, and `Diag` the six diagnostic templates (one `{s}` for `field_invalid`, `token_invalid`,
+  `message` and `cluster_value`; two for `did_you_mean` and `cluster_invalid`). `Locale.validate` requires every `Meta`
+  and `Builtin` field to be non-empty, so a user-written locale literal must supply the two new `Meta` fields.
 - `CLI.i18n()` seeds the builder with `CLI.default_locale` under `""` and `CLI.i18n_keys`; it is a compile error on a
   non-root namespace. `CLI.default_locale` remains available for callers that intentionally render the declaration
   default.
@@ -1179,7 +1195,8 @@ itself; a failed element decode is reported before validation, with `diag.field`
   sub-views. It is not idempotent.
 - `CLI.deinit` is a namespace function. `view.deinit(...)` does not compile, and the receiver must be a `var`.
 - An arena is the simplest lifetime. Explicit `CLI.deinit` matters when a general-purpose allocator is used.
-- `Diag.deinit` frees only `message`; `field`, `token` and `unknown` are borrowed.
+- `Diag.deinit` frees only `message`; `field`, `token`, `short` and `unknown` are borrowed, and `cluster_value` is a
+  plain `bool`.
 - `helpText`, `HelpData.renderCompact`, `HelpData.deinit`, `Completion.text` and `Completion.install` return or release
   caller-owned memory.
 - `View.__i18n` is a pointer into comptime-static locale storage. It is never freed. `View.__no_color` is a plain
@@ -1241,6 +1258,7 @@ The following are compile errors:
 | Terminator          | `--` makes the rest literal and stops command handoff.                                                       |
 | Commands            | A command token hands the remaining payload to that level. `command(view)` dispatches; tags are field names. |
 | Flags across levels | A flag missing locally is retried on ancestors; names are unique along a chain; siblings may reuse.          |
+| Short flags         | Boolean shorts combine (`-rvf` is `-r -v -f`); a value-taking letter or a `=value` suffix is `MissingValue`.  |
 | `Alt`               | At most one branch active; all members of the active branch are required.                                    |
 | Optional flags      | `?T`, `null` when absent, no defaults, validation skipped when null.                                         |
 | Help                | `-h`/`--help` anywhere bypasses checks, renders the deepest merged page and exits 0.                         |

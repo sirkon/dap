@@ -70,6 +70,8 @@ const english: I18n.Locale = .{
     .diag = .{
         .field_invalid = "error: field '{s}' is invalid or missing",
         .token_invalid = "error: token '{s}' is invalid",
+        .cluster_invalid = "error: short flag '-{s}' in '{s}' cannot be combined",
+        .cluster_value = "error: short flag combination '{s}' cannot take a value",
         .message = "error: {s}",
         .did_you_mean = "error: did you mean '{s}{s}'?",
     },
@@ -113,6 +115,8 @@ pub const I18n = struct {
         pub const Diag = struct {
             field_invalid: String,
             token_invalid: String,
+            cluster_invalid: String,
+            cluster_value: String,
             message: String,
             did_you_mean: String,
         };
@@ -204,6 +208,8 @@ pub const I18n = struct {
                 }
                 checkTemplate("Diag.field_invalid", self.diag.field_invalid, 1);
                 checkTemplate("Diag.token_invalid", self.diag.token_invalid, 1);
+                checkTemplate("Diag.cluster_invalid", self.diag.cluster_invalid, 2);
+                checkTemplate("Diag.cluster_value", self.diag.cluster_value, 1);
                 checkTemplate("Diag.message", self.diag.message, 1);
                 checkTemplate("Diag.did_you_mean", self.diag.did_you_mean, 2);
             }
@@ -342,6 +348,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "неверное поле '{s}' или оно отсутствует",
             .token_invalid = "неверный токен '{s}'",
+            .cluster_invalid = "короткий флаг '-{s}' в '{s}' нельзя комбинировать",
+            .cluster_value = "комбинация коротких флагов '{s}' не может иметь значение",
             .message = "{s}",
             .did_you_mean = "возможно, вы имели в виду '{s}{s}'?",
         },
@@ -365,6 +373,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "错误：字段 '{s}' 无效或缺失",
             .token_invalid = "错误：标记 '{s}' 无效",
+            .cluster_invalid = "错误：短标记 '-{s}' 在 '{s}' 中不能组合",
+            .cluster_value = "错误：短标记组合 '{s}' 不能带值",
             .message = "错误：{s}",
             .did_you_mean = "错误：您是指 '{s}{s}' 吗？",
         },
@@ -388,6 +398,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "error: el campo '{s}' no es válido o falta",
             .token_invalid = "error: el token '{s}' no es válido",
+            .cluster_invalid = "error: el flag corto '-{s}' en '{s}' no se puede combinar",
+            .cluster_value = "error: la combinación de flags cortos '{s}' no puede llevar valor",
             .message = "error: {s}",
             .did_you_mean = "error: ¿quiso decir '{s}{s}'?",
         },
@@ -411,6 +423,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "errore: il campo '{s}' non è valido o manca",
             .token_invalid = "errore: il token '{s}' non è valido",
+            .cluster_invalid = "errore: il flag breve '-{s}' in '{s}' non può essere combinato",
+            .cluster_value = "errore: la combinazione di flag brevi '{s}' non può avere un valore",
             .message = "errore: {s}",
             .did_you_mean = "errore: intendevi '{s}{s}'?",
         },
@@ -434,6 +448,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "erreur : le champ '{s}' est invalide ou manquant",
             .token_invalid = "erreur : le jeton '{s}' est invalide",
+            .cluster_invalid = "erreur : le drapeau court '-{s}' dans '{s}' ne peut pas être combiné",
+            .cluster_value = "erreur : une combinaison de drapeaux courts '{s}' ne peut pas porter de valeur",
             .message = "erreur : {s}",
             .did_you_mean = "erreur : vouliez-vous dire '{s}{s}' ?",
         },
@@ -457,6 +473,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "Fehler: Feld '{s}' ist ungültig oder fehlt",
             .token_invalid = "Fehler: Token '{s}' ist ungültig",
+            .cluster_invalid = "Fehler: Kurzflag '-{s}' in '{s}' kann nicht kombiniert werden",
+            .cluster_value = "Fehler: Eine Kombination von Kurzflags '{s}' kann keinen Wert annehmen",
             .message = "Fehler: {s}",
             .did_you_mean = "Fehler: Meinten Sie '{s}{s}'?",
         },
@@ -480,6 +498,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "오류: '{s}' 필드가 올바르지 않거나 없습니다",
             .token_invalid = "오류: '{s}' 토큰이 올바르지 않습니다",
+            .cluster_invalid = "오류: 짧은 플래그 '-{s}'('{s}')는 조합할 수 없습니다",
+            .cluster_value = "오류: 짧은 플래그 조합 '{s}'에는 값을 지정할 수 없습니다",
             .message = "오류: {s}",
             .did_you_mean = "오류: 혹시 '{s}{s}'입니까?",
         },
@@ -503,6 +523,8 @@ pub const I18n = struct {
         .diag = .{
             .field_invalid = "エラー: フィールド '{s}' が無効または欠落しています",
             .token_invalid = "エラー: トークン '{s}' が無効です",
+            .cluster_invalid = "エラー: 短いフラグ '-{s}'（'{s}'）は組み合わせられません",
+            .cluster_value = "エラー: 短いフラグの組み合わせ '{s}' に値は指定できません",
             .message = "エラー: {s}",
             .did_you_mean = "エラー: '{s}{s}' のことですか?",
         },

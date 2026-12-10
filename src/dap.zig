@@ -861,7 +861,9 @@ pub const DecodeError = std.mem.Allocator.Error || error{
 pub const ParseError = error{
     /// A long or short flag token matched no declaration.
     UnknownFlag,
-    /// A non-bool flag was given without a value.
+    /// A non-bool flag was given without a value, a letter of a combined short
+    /// token (`-rvf`) resolved to a non-bool flag, or a combination carried
+    /// `=value` (which a combination cannot do).
     MissingValue,
     /// A required flag/argument was never provided.
     MissingRequired,
@@ -904,13 +906,20 @@ pub const Suggest = union(enum) {
     cmd: SuggestValid,
 };
 
-/// Diagnostic detail for the most recent failed `parse`. `field` and `token`
-/// borrow caller-owned memory (declaration names / argv); `message` is
+/// Diagnostic detail for the most recent failed `parse`. `field`, `token` and
+/// `short` borrow caller-owned memory (declaration names / argv); `message` is
 /// allocated with the parser's allocator and must be released by `deinit`.
 pub const Diag = struct {
     field: ?String = null,
     token: ?String = null,
     message: ?String = null,
+    /// The one letter of a combined short token (`-rvf`) the parse failed on.
+    /// Borrowed from argv, so `deinit` never frees it. `null` when the letter
+    /// is not printable ASCII; the whole token in `token` then names it.
+    short: ?String = null,
+    /// The token named a combination and carried `=value`, which a
+    /// combination cannot do.
+    cluster_value: bool = false,
     /// Populated when a flag token or a bare command-shaped token matched no
     /// declaration but a close candidate exists. The payload strings are
     /// borrowed from the declaration (compile-time known), so `deinit` does
@@ -3636,18 +3645,30 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
         ) HelpError!String {
             const d = diag orelse return "";
             var wrote = false;
-            if (d.field) |f| {
-                const line = try fillTemplate(allocator, locale.diag.field_invalid, &.{f});
+            if (d.cluster_value) {
+                const line = try fillTemplate(allocator, locale.diag.cluster_value, &.{d.token orelse ""});
                 defer allocator.free(line);
                 try buf.appendSlice(allocator, line);
                 wrote = true;
-            }
-            if (d.token) |t| {
-                if (wrote) try buf.append(allocator, '\n');
-                const line = try fillTemplate(allocator, locale.diag.token_invalid, &.{t});
+            } else if (d.short) |sh| {
+                const line = try fillTemplate(allocator, locale.diag.cluster_invalid, &.{ sh, d.token orelse "" });
                 defer allocator.free(line);
                 try buf.appendSlice(allocator, line);
                 wrote = true;
+            } else {
+                if (d.field) |f| {
+                    const line = try fillTemplate(allocator, locale.diag.field_invalid, &.{f});
+                    defer allocator.free(line);
+                    try buf.appendSlice(allocator, line);
+                    wrote = true;
+                }
+                if (d.token) |t| {
+                    if (wrote) try buf.append(allocator, '\n');
+                    const line = try fillTemplate(allocator, locale.diag.token_invalid, &.{t});
+                    defer allocator.free(line);
+                    try buf.appendSlice(allocator, line);
+                    wrote = true;
+                }
             }
             if (d.message) |m| {
                 if (wrote) try buf.append(allocator, '\n');
@@ -3705,8 +3726,14 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             no_color: bool,
         ) void {
             const d = diag orelse return;
-            if (d.field) |f| printDiagLine(allocator, locale.diag.field_invalid, &.{f}, width);
-            if (d.token) |t| printDiagLine(allocator, locale.diag.token_invalid, &.{t}, width);
+            if (d.cluster_value) {
+                printDiagLine(allocator, locale.diag.cluster_value, &.{d.token orelse ""}, width);
+            } else if (d.short) |sh| {
+                printDiagLine(allocator, locale.diag.cluster_invalid, &.{ sh, d.token orelse "" }, width);
+            } else {
+                if (d.field) |f| printDiagLine(allocator, locale.diag.field_invalid, &.{f}, width);
+                if (d.token) |t| printDiagLine(allocator, locale.diag.token_invalid, &.{t}, width);
+            }
             if (d.message) |m| printDiagLine(allocator, locale.diag.message, &.{m}, width);
             if (d.unknown) |u| {
                 const hl = HelpHighlight.resolve(effectiveHighlight(
@@ -3938,6 +3965,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                                     .up = up,
                                     .assign_long = ancestorFns(@This()).assignLong,
                                     .assign_short = ancestorFns(@This()).assignShort,
+                                    .assign_short_cluster = ancestorFns(@This()).assignCluster,
                                 };
                                 var sub: S.View = undefined;
                                 @field(v, c.view_field) = S.parseInnerHelp(allocator, environ, locale, no_color, args[i + 1 ..], diag, help_seen, &chain, &sub) catch |err| {
@@ -4041,6 +4069,8 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             const name = if (eq) |e| body[0..e] else body;
             const eqv: ?[]const u8 = if (eq) |e| body[e + 1 ..] else null;
 
+            if (name.len >= 2) return consumeShortCluster(allocator, v, seen, tok, name, eqv, diag, up);
+
             if (try assignShortFlag(@This(), allocator, v, seen, args, i, diag, name, eqv)) return;
             var p = up;
             while (p) |frame| : (p = frame.up) {
@@ -4052,6 +4082,41 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 if (suggest) d.unknown = suggestProbe(all_specs, cmd_entries, .short, name);
             }
             return error.UnknownFlag;
+        }
+
+        /// Parse a combined short token (`-rvf`) as the sequence of its
+        /// letters. Only boolean flags combine: every letter must resolve to a
+        /// bool flag at this level or at an ancestor, and nothing is read from
+        /// `args`, so a value can never sit inside a combination. A token whose
+        /// name is one byte never gets here and keeps the single-flag path.
+        fn consumeShortCluster(allocator: std.mem.Allocator, v: *View, seen: *[all_specs.len]bool, tok: []const u8, name: []const u8, eqv: ?[]const u8, diag: ?*Diag, up: ?*const Ancestor) ParseError!void {
+            if (eqv != null) {
+                if (diag) |d| {
+                    d.token = tok;
+                    d.cluster_value = true;
+                }
+                return error.MissingValue;
+            }
+            for (name, 0..) |c, bi| {
+                const letter = name[bi .. bi + 1];
+                var matched = try assignShortClusterLetter(@This(), allocator, v, seen, diag, tok, letter);
+                if (!matched) {
+                    var p = up;
+                    while (p) |frame| : (p = frame.up) {
+                        matched = try frame.assign_short_cluster(frame.ctx, allocator, diag, tok, letter);
+                        if (matched) break;
+                    }
+                }
+                if (!matched) {
+                    // A cluster letter has no candidate worth suggesting, so
+                    // `unknown` stays null and the cluster line names it.
+                    if (diag) |d| {
+                        d.token = tok;
+                        d.short = if (c >= 0x20 and c < 0x7f) letter else null;
+                    }
+                    return error.UnknownFlag;
+                }
+            }
         }
 
         fn assignPositional(allocator: std.mem.Allocator, v: *View, seen: *[all_specs.len]bool, pos: *usize, tok: []const u8, diag: ?*Diag, suggest: bool) ParseError!void {
@@ -4159,7 +4224,7 @@ fn Sub(comptime Cmd: type, comptime app: App) type {
 /// the parent's path anchor, its meta strings, the parent's renderer.
 /// One active ancestor level handed down to a sub-parse, so a flag token that
 /// misses the sub's own specs can be resolved up the command chain. The
-/// ancestor's type is erased behind a context pointer plus the two assign
+/// ancestor's type is erased behind a context pointer plus the three assign
 /// entry points; `up` links to the next ancestor towards the root. Flags of
 /// every ancestor merge into deep help and are unique along the active command
 /// chain, so resolving them here keeps parsing consistent with what help
@@ -4169,6 +4234,9 @@ const Ancestor = struct {
     up: ?*const Ancestor,
     assign_long: *const fn (*anyopaque, std.mem.Allocator, []const []const u8, *usize, ?*Diag, []const u8, ?[]const u8) ParseError!bool,
     assign_short: *const fn (*anyopaque, std.mem.Allocator, []const []const u8, *usize, ?*Diag, []const u8, ?[]const u8) ParseError!bool,
+    /// Resolve one letter of a combined short token (`-rvf`). A combination
+    /// never reads a token from the wire, so this takes no `args`/`i`.
+    assign_short_cluster: *const fn (*anyopaque, std.mem.Allocator, ?*Diag, []const u8, []const u8) ParseError!bool,
 };
 
 /// Typed parse state of one ancestor level (its `View` plus the `seen` flags),
@@ -4180,7 +4248,7 @@ fn ParseFrame(comptime NS: type) type {
     };
 }
 
-/// Build the two type-erased entry points of one ancestor level.
+/// Build the three type-erased entry points of one ancestor level.
 fn ancestorFns(comptime NS: type) type {
     return struct {
         fn assignLong(ctx: *anyopaque, allocator: std.mem.Allocator, args: []const []const u8, i: *usize, diag: ?*Diag, name: []const u8, eqv: ?[]const u8) ParseError!bool {
@@ -4191,6 +4259,11 @@ fn ancestorFns(comptime NS: type) type {
         fn assignShort(ctx: *anyopaque, allocator: std.mem.Allocator, args: []const []const u8, i: *usize, diag: ?*Diag, name: []const u8, eqv: ?[]const u8) ParseError!bool {
             const frame: *ParseFrame(NS) = @ptrCast(@alignCast(ctx));
             return assignShortFlag(NS, allocator, frame.v, frame.seen, args, i, diag, name, eqv);
+        }
+
+        fn assignCluster(ctx: *anyopaque, allocator: std.mem.Allocator, diag: ?*Diag, tok: []const u8, letter: []const u8) ParseError!bool {
+            const frame: *ParseFrame(NS) = @ptrCast(@alignCast(ctx));
+            return assignShortClusterLetter(NS, allocator, frame.v, frame.seen, diag, tok, letter);
         }
     };
 }
@@ -4698,6 +4771,42 @@ fn assignShortFlag(
                     return true;
                 }
             }
+        }
+    }
+    return false;
+}
+
+/// Bind one letter of a combined short token (`-rvf`) against one level's
+/// specs: `true` when a bool flag with that short alias exists here and was
+/// set. A flag that needs a value is `MissingValue`, since a combination
+/// cannot carry one. Generalised over `NS` like `assignShortFlag`, so
+/// `ancestorFns` can run it for ancestor levels too. `short` aliases are
+/// unique per level and along the active chain, so the first match is the only
+/// match and no priority is needed.
+fn assignShortClusterLetter(
+    comptime NS: type,
+    allocator: std.mem.Allocator,
+    v: *NS.View,
+    seen: *[NS.specs.len]bool,
+    diag: ?*Diag,
+    tok: []const u8,
+    letter: []const u8,
+) ParseError!bool {
+    inline for (NS.specs, 0..) |s, si| {
+        if (s.kind != .flag) continue;
+        const sh = s.short orelse continue;
+        if (sh.len != 1) continue;
+        if (sh[0] == letter[0]) {
+            if (s.vtype != bool) {
+                if (diag) |d| {
+                    d.token = tok;
+                    d.field = s.name;
+                    d.short = letter;
+                }
+                return error.MissingValue;
+            }
+            try assignValue(s, NS.View, allocator, v, seen, si, "true", diag);
+            return true;
         }
     }
     return false;
@@ -10634,6 +10743,12 @@ test "M31: a short name must be one ASCII letter or digit" {
         };
         comptime _ = normalize(Bad);
     }
+    if (false) {
+        const Bad = .{
+            .a = Flag(u8){ .short = "ä" },
+        };
+        comptime _ = normalize(Bad);
+    }
     // A digit is legal, so the `-1` / `-2` Alt branches keep compiling.
     const Digits = .{
         .mode = Alt(.{ .one = .{ .x = Flag(bool){ .short = "1" } }, .two = .{ .y = Flag(bool){ .short = "2" } } }),
@@ -12418,4 +12533,398 @@ test "M45: a non-string nested list is still a compile error" {
         const BadU64 = struct { x: Flag([][]u64) = .{} };
         comptime _ = specFromField(fieldsOf(BadU64)[0]);
     }
+}
+
+// M46: combined short boolean flags. `-rvf` parses as `-r -v -f`; a
+// combination never reads a value, so a non-bool letter or a `=value` token is
+// a `MissingValue`, and an unknown letter reports itself in `Diag.short`.
+
+const M46Def = .{
+    .force = Flag(bool){ .long = "force", .short = "f" },
+    .recursive = Flag(bool){ .long = "recursive", .short = "r" },
+    .verbose = Flag(bool){ .long = "verbose", .short = "v" },
+    .interactive = Optional(Flag(bool){ .long = "interactive", .short = "i" }),
+    .quiet = Flag(bool){ .short = "q", .shortonly = true },
+    .jobs = Flag(u8){ .long = "jobs", .short = "j", .default = defaultValue(u8, 2) },
+    .count = Flag(u8){ .short = "C", .shortonly = true, .default = defaultValue(u8, 5) },
+    .file = Argument(String){ .default = defaultValue(String, "f") },
+};
+
+const M46 = generate(App{ .name = "m46", .help = "m46" }, M46Def);
+
+const M46AltDef = .{
+    .mode = Alt(.{ .a = .{ .one = Flag(bool){ .short = "1" } }, .b = .{ .two = Flag(bool){ .short = "2" } } }),
+};
+
+const M46Alt = generate(App{ .name = "m46-alt", .help = "m46-alt" }, M46AltDef);
+
+const M46DigitsDef = .{
+    .one = Flag(bool){ .short = "1" },
+    .two = Flag(bool){ .short = "2" },
+    .three = Flag(bool){ .short = "3" },
+};
+
+const M46Digits = generate(App{ .name = "m46-digits", .help = "m46-digits" }, M46DigitsDef);
+
+const M46CmdDef = .{
+    .verbose = Flag(bool){ .long = "verbose", .short = "v" },
+    .workspace = Command(.{ .help = "Workspace commands." }, .{
+        .build = Command(.{ .help = "Build." }, .{
+            .release = Flag(bool){ .long = "release", .short = "r" },
+        }),
+    }),
+};
+
+const M46Cmd = generate(App{ .name = "m46-cmd", .help = "m46-cmd" }, M46CmdDef);
+
+test "M46: a cluster sets every letter like separate flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var diag: Diag = .{};
+
+    var clustered = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-rvf"}, &diag);
+    const separate = try M46.parseInner(allocator, std.process.Environ.empty, &.{ "-r", "-v", "-f" }, &diag);
+    try std.testing.expect(clustered.recursive);
+    try std.testing.expect(clustered.verbose);
+    try std.testing.expect(clustered.force);
+
+    // The defaulted string argument is a fresh allocation per parse and
+    // `std.meta.eql` compares slices by pointer; everything else must match.
+    clustered.file = separate.file;
+    try std.testing.expect(std.meta.eql(clustered, separate));
+}
+
+test "M46: repeated letters behave like repeated flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var diag: Diag = .{};
+
+    const twice = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-vv"}, &diag);
+    try std.testing.expect(twice.verbose);
+    try std.testing.expectEqual(@as(u8, 2), twice.jobs);
+
+    const thrice = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-vvv"}, &diag);
+    try std.testing.expect(thrice.verbose);
+
+    const mixed = try M46.parseInner(allocator, std.process.Environ.empty, &.{ "-v", "--verbose" }, &diag);
+    try std.testing.expect(mixed.verbose);
+}
+
+test "M46: an optional bool combines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M46.parseInner(arena.allocator(), std.process.Environ.empty, &.{"-vi"}, &diag);
+    try std.testing.expect(v.verbose);
+    try std.testing.expectEqual(@as(?bool, true), v.interactive);
+}
+
+test "M46: a shortonly bool combines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M46.parseInner(arena.allocator(), std.process.Environ.empty, &.{"-qv"}, &diag);
+    try std.testing.expect(v.quiet);
+    try std.testing.expect(v.verbose);
+}
+
+test "M46: the help letter combines" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M46.parseInner(arena.allocator(), std.process.Environ.empty, &.{"-vh"}, &diag);
+    try std.testing.expect(v.verbose);
+    try std.testing.expect(v.builtin_help);
+}
+
+test "M46: an ancestor letter resolves up the command chain" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M46Cmd.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "workspace", "build", "-vr" },
+        &diag,
+    );
+    try std.testing.expect(v.verbose);
+    try std.testing.expect(v._workspace.?._build.?.release);
+}
+
+test "M46: one Alt branch combines, two conflict" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var diag: Diag = .{};
+
+    const same = try M46Alt.parseInner(allocator, std.process.Environ.empty, &.{"-11"}, &diag);
+    try std.testing.expect(same.mode.?.a.one);
+
+    var conflict: Diag = .{};
+    try std.testing.expectError(
+        error.ConflictingAlt,
+        M46Alt.parseInner(allocator, std.process.Environ.empty, &.{"-12"}, &conflict),
+    );
+    try std.testing.expectEqualStrings("mode", conflict.field.?);
+    try std.testing.expect(conflict.token == null);
+    try std.testing.expect(conflict.short == null);
+}
+
+test "M46: an unknown letter reports itself" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var bad: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{"-rvx"}, &bad),
+    );
+    try std.testing.expectEqualStrings("-rvx", bad.token.?);
+    try std.testing.expectEqualStrings("x", bad.short.?);
+    try std.testing.expect(bad.field == null);
+    try std.testing.expect(bad.unknown == null);
+
+    var wide: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{"-r\xc3\xa4"}, &wide),
+    );
+    try std.testing.expectEqualStrings("-r\xc3\xa4", wide.token.?);
+    try std.testing.expect(wide.short == null);
+}
+
+test "M46: a non-bool letter cannot combine" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var tail: Diag = .{};
+    try std.testing.expectError(
+        error.MissingValue,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{"-vj"}, &tail),
+    );
+    try std.testing.expectEqualStrings("jobs", tail.field.?);
+    try std.testing.expectEqualStrings("j", tail.short.?);
+    try std.testing.expectEqualStrings("-vj", tail.token.?);
+
+    var head: Diag = .{};
+    try std.testing.expectError(
+        error.MissingValue,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{"-jv"}, &head),
+    );
+    try std.testing.expectEqualStrings("jobs", head.field.?);
+    try std.testing.expectEqualStrings("j", head.short.?);
+    try std.testing.expectEqualStrings("-jv", head.token.?);
+
+    // The following token is data: the cluster never reaches for it, so the
+    // parse fails the same way whether or not it is there.
+    var trailing: Diag = .{};
+    try std.testing.expectError(
+        error.MissingValue,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{ "-vj", "3" }, &trailing),
+    );
+    try std.testing.expectEqualStrings("-vj", trailing.token.?);
+    try std.testing.expectEqualStrings("jobs", trailing.field.?);
+}
+
+test "M46: a value on a single short flag keeps the old path" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var diag: Diag = .{};
+
+    const inline_form = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-j=3"}, &diag);
+    try std.testing.expectEqual(@as(u8, 3), inline_form.jobs);
+
+    const shortonly = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-C=3"}, &diag);
+    try std.testing.expectEqual(@as(u8, 3), shortonly.count);
+
+    const boolean = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-v=true"}, &diag);
+    try std.testing.expect(boolean.verbose);
+}
+
+test "M46: a combination never takes a value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    for ([_][]const u8{ "-rv=true", "-rv=" }) |tok| {
+        var diag: Diag = .{};
+        try std.testing.expectError(
+            error.MissingValue,
+            M46.parseInner(allocator, std.process.Environ.empty, &.{tok}, &diag),
+        );
+        try std.testing.expectEqualStrings(tok, diag.token.?);
+        try std.testing.expect(diag.cluster_value);
+        try std.testing.expect(diag.short == null);
+        try std.testing.expect(diag.field == null);
+    }
+
+    // `r` and `v` sit in competing branches, so a parse that assigned either
+    // letter would report `ConflictingAlt` and materialize the union. The
+    // `=value` guard returns before the letter loop, so neither happens.
+    const EqvDef = .{
+        .mode = Alt(.{
+            .one = .{ .recursive = Flag(bool){ .short = "r" } },
+            .two = .{ .verbose = Flag(bool){ .short = "v" } },
+        }),
+    };
+    const Eqv = generate(App{ .name = "m46-eqv", .help = "m46-eqv" }, EqvDef);
+    var failed: Eqv.View = undefined;
+    var eqv_diag: Diag = .{};
+    try std.testing.expectError(
+        error.MissingValue,
+        Eqv.parseInnerHelp(
+            allocator,
+            std.process.Environ.empty,
+            &Eqv.default_locale,
+            false,
+            &.{"-rv=true"},
+            &eqv_diag,
+            false,
+            null,
+            &failed,
+        ),
+    );
+    try std.testing.expect(failed.mode == null);
+    try std.testing.expect(eqv_diag.cluster_value);
+
+    var cluster_letter: Diag = .{};
+    try std.testing.expectError(
+        error.MissingValue,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{"-C3"}, &cluster_letter),
+    );
+    try std.testing.expectEqualStrings("count", cluster_letter.field.?);
+    try std.testing.expectEqualStrings("C", cluster_letter.short.?);
+    try std.testing.expectEqualStrings("-C3", cluster_letter.token.?);
+}
+
+test "M46: declared digit shorts combine, undeclared ones do not" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var diag: Diag = .{};
+
+    const both = try M46Digits.parseInner(allocator, std.process.Environ.empty, &.{"-12"}, &diag);
+    try std.testing.expect(both.one);
+    try std.testing.expect(both.two);
+
+    var stop: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M46Digits.parseInner(allocator, std.process.Environ.empty, &.{"-3.14"}, &stop),
+    );
+    try std.testing.expectEqualStrings("-3.14", stop.token.?);
+    try std.testing.expectEqualStrings(".", stop.short.?);
+
+    var undeclared: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M46.parseInner(allocator, std.process.Environ.empty, &.{"-12"}, &undeclared),
+    );
+    try std.testing.expectEqualStrings("-12", undeclared.token.?);
+    try std.testing.expectEqualStrings("1", undeclared.short.?);
+}
+
+test "M46: the terminator keeps a cluster token positional" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M46.parseInner(arena.allocator(), std.process.Environ.empty, &.{ "--", "-rvf" }, &diag);
+    try std.testing.expectEqualStrings("-rvf", v.file);
+    try std.testing.expect(!v.recursive);
+    try std.testing.expect(!v.verbose);
+}
+
+test "M46: single short forms are unchanged" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var diag: Diag = .{};
+
+    const one = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-r"}, &diag);
+    try std.testing.expect(one.recursive);
+
+    const separate = try M46.parseInner(allocator, std.process.Environ.empty, &.{ "-C", "3" }, &diag);
+    try std.testing.expectEqual(@as(u8, 3), separate.count);
+
+    const eq = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-C=3"}, &diag);
+    try std.testing.expectEqual(@as(u8, 3), eq.count);
+
+    const off = try M46.parseInner(allocator, std.process.Environ.empty, &.{"-r=false"}, &diag);
+    try std.testing.expect(!off.recursive);
+}
+
+test "M46: a cluster failure renders one localized line" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+
+    const letter: Diag = .{ .field = "jobs", .token = "-rvx", .short = "x" };
+    const text = try M46.buildErrorText(&buf, std.testing.allocator, &letter, &M46.default_locale);
+    try std.testing.expectEqualStrings("error: short flag '-x' in '-rvx' cannot be combined", text);
+
+    buf.clearRetainingCapacity();
+    const with_value: Diag = .{ .token = "-rv=true", .cluster_value = true };
+    const value_text = try M46.buildErrorText(&buf, std.testing.allocator, &with_value, &M46.default_locale);
+    try std.testing.expectEqualStrings("error: short flag combination '-rv=true' cannot take a value", value_text);
+
+    buf.clearRetainingCapacity();
+    const suggested: Diag = .{
+        .token = "-rvx",
+        .short = "x",
+        .unknown = .{ .flag = .{
+            .name = "dry_run",
+            .short = "d",
+            .kind = .flag,
+            .distance = 1,
+            .reason = .edit,
+        } },
+    };
+    const suggested_text = try M46.buildErrorText(&buf, std.testing.allocator, &suggested, &M46.default_locale);
+    const expected =
+        \\error: short flag '-x' in '-rvx' cannot be combined
+        \\error: did you mean '-d'?
+    ;
+    try std.testing.expectEqualStrings(expected, suggested_text);
+}
+
+test "M46: the cluster templates fill their slots" {
+    const english = M46.default_locale.diag;
+    const invalid = try fillTemplate(std.testing.allocator, english.cluster_invalid, &.{ "j", "-vj" });
+    defer std.testing.allocator.free(invalid);
+    try std.testing.expectEqualStrings("error: short flag '-j' in '-vj' cannot be combined", invalid);
+
+    const value = try fillTemplate(std.testing.allocator, english.cluster_value, &.{"-rv"});
+    defer std.testing.allocator.free(value);
+    try std.testing.expectEqualStrings("error: short flag combination '-rv' cannot take a value", value);
+
+    const ru_invalid = try fillTemplate(std.testing.allocator, I18n.ru.diag.cluster_invalid, &.{ "j", "-vj" });
+    defer std.testing.allocator.free(ru_invalid);
+    try std.testing.expectEqualStrings("короткий флаг '-j' в '-vj' нельзя комбинировать", ru_invalid);
+
+    const ru_value = try fillTemplate(std.testing.allocator, I18n.ru.diag.cluster_value, &.{"-rv"});
+    defer std.testing.allocator.free(ru_value);
+    try std.testing.expectEqualStrings("комбинация коротких флагов '-rv' не может иметь значение", ru_value);
+}
+
+test "M46: Diag.deinit releases only the message" {
+    var diag: Diag = .{
+        .field = "jobs",
+        .token = "-vj",
+        .short = "j",
+        .message = try std.testing.allocator.dupe(u8, "m"),
+    };
+    diag.deinit(std.testing.allocator);
+    try std.testing.expect(diag.message == null);
+    try std.testing.expectEqualStrings("jobs", diag.field.?);
+    try std.testing.expectEqualStrings("-vj", diag.token.?);
+    try std.testing.expectEqualStrings("j", diag.short.?);
 }

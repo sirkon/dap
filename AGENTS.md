@@ -7,21 +7,23 @@
 
 ## Status: implemented
 
-The core pipeline is implemented and green. `zig build test` (both test roots), `zig test src/dap.zig` (519 tests),
-`zig test src/compose.zig` (555 tests, including the imported `dap.zig`/`checks.zig`/`completion.zig`/`width.zig`
+The core pipeline is implemented and green. `zig build test` (both test roots), `zig test src/dap.zig` (536 tests),
+`zig test src/compose.zig` (572 tests, including the imported `dap.zig`/`checks.zig`/`completion.zig`/`width.zig`
 blocks) and `zig test src/i18n.zig` (8 tests) pass. Runtime help and diagnostics are localizable: a declaration names
 translations by i18n key, `parse` selects a locale from `init.minimal.environ` through a comptime builder, and the
 selected locale travels in the `View`. Compact help is width-aware: the page targets `App.target_usage_width`, narrows
 to the real terminal width (terminal query first, `COLUMNS` second), wraps inside a per-section help column, and falls
 back to a stacked layout on a narrow page or when the flag column takes more than 38% of the page. A value type may be
 a string list (`dap.StringList` / `[][]const u8`, or `[][]u8`), the one permitted level of nested slices, so a
-repeatable string option accumulates one token per occurrence. The milestone-tagged M1–M45 blocks are the plan of
-record; there is no `PLAN.md`.
+repeatable string option accumulates one token per occurrence. Boolean short flags combine POSIX-style: `-rvf` means
+`-r -v -f`, only boolean flags join a combination, and a value inside one is a `MissingValue` failure that consumes no
+further token. The milestone-tagged M1–M46 blocks are the plan of record; there is no `PLAN.md`.
 
 - `src/dap.zig` holds the DSL, spec normalization, `generate`, `Enumeration`, `Command`, `Alt`, runtime help
   (`HelpData` + `renderHelpWithStyle`/`renderCompact`, rendered in a selected locale), `HelpError`, typo suggestions
   (`SuggestValid`/`Suggest` + the `suggest*` family), `DecodeError`/`ParseError`, `Diag`, the `_completion_internal`
-  bridge, the generated wiring, variadic (`[]T`) value accumulation, boolean spellings, and the test suite.
+  bridge, the generated wiring, variadic (`[]T`) value accumulation, boolean spellings, combined short boolean
+  tokens, and the test suite.
 - `src/completion.zig` owns the whole completion feature: the public `Completion` namespace, the
   `Level`/`Binding`/`Model` tables, script emitters, the hidden route, and the M19–M26 and M40 tests. It imports
   `dap.zig` directly; the cycle resolves lazily.
@@ -103,7 +105,9 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   `declCompletion`, `groupSpecs`, `altSpecs`, `specViewType`, `assignValue`, `helpRequested`, `validateAlt`,
   `resolveAbsent`, `Sub`/`subApp`/`CommandPayloadOf`/ `commandNodes`), then the type helpers and decode/append/help
   machinery (`isDecodable`/`isListType`/`listElement`/`decodedType`/`specValueType`,
-  `decodeBool`/`decodeInto`/`deinitValue`, `copyElement`/ `assignDirectDefault`/`appendValue`), then the test blocks.
+  `decodeBool`/`decodeInto`/`deinitValue`, `copyElement`/ `assignDirectDefault`/`appendValue`,
+  `assignShortClusterLetter`), then the test blocks (`consumeShortCluster` sits inside `Base`, beside
+  `consumeShortFlag`).
   The `check*` validators and the global flag-name walk live in `checks.zig`; `dap.zig` reaches them through the narrow
   `_checks_internal` bridge (`Field`, `Spec`, `NormResult`, `CommandEntry`, `fieldsOf`, `typeOfField`, `normalize`,
   `withBuiltinHelp`, `specFromField`, `builtin_help_field`), the same arrangement as `_completion_internal`.
@@ -201,9 +205,9 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   occurrence retries as a first append. `assignValue` guards each branch with `comptime isListType(s.vtype)`: an `Alt`
   member appends through the payload field address (first append `first = !seen[si]`), an optional flag materializes
   `&.{}` on its first occurrence and appends with `first = false`, and a plain spec appends with `first = !seen[si]`.
-  `seen[si]` is set only after a successful append. `assignLongFlag`/`assignShortFlag` are unchanged: `s.vtype != bool`
-  already makes a list flag take a value, so `--n` consumes the next token verbatim and a trailing `--n` is
-  `MissingValue`. `assignPositional` matches a variadic slot regardless of `seen` and never advances `pos`, so an
+  `seen[si]` is set only after a successful append. `assignLongFlag`/`assignShortFlag` still take a value whenever
+  `s.vtype != bool` (the cluster split is only a guard in front of `assignShortFlag`'s body), so `--n` consumes the next
+  token verbatim and a trailing `--n` is `MissingValue`. `assignPositional` matches a variadic slot regardless of `seen` and never advances `pos`, so an
   interleaved flag does not end the list; `--` reaches it through the same path, while `-1` stays a flag token
   (`UnknownFlag`). `checks.checkVariadicArguments`, called from `normalizeRanked` right after `checkArgumentDefaults`,
   rejects a variadic argument that is not the last one, because saturated slots could never be split.
@@ -225,6 +229,20 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   already shares it: `assignLongFlag`/`assignShortFlag` pass `eqv orelse "true"` for a bool spec, and a positional bool
   argument decodes through `decodeInto`, so a bare `--switch` stays `true` and a bool flag never consumes the following
   token.
+- Short tokens split on the first `=`: `body = tok[1..]`, `name` before it, `eqv` after. A token whose `name` is one
+  byte stays on the single-flag path, so `-v=true`, `-r=`, `-C 3`, `-C=3`, `-j=3`, `-` and `--x` keep their old
+  behavior byte for byte. A `name` of two or more bytes is a _cluster_: `consumeShortCluster` (inside the `Base`
+  namespace, beside `consumeShortFlag`) binds each byte through `assignShortClusterLetter` (file level, beside
+  `assignShortFlag`, generalized over `NS`) and retries a miss against ancestors through
+  `Ancestor.assign_short_cluster`. Only `bool` specs combine: a letter that resolves to any other value is
+  `MissingValue` with `diag.field` and `diag.short` set, and a cluster carrying `eqv` is `MissingValue` before any
+  letter is bound (`diag.cluster_value`, no `diag.short`). The loop never reads `args` or advances the scan index, so
+  `-rf file` fails on `f` and `file` stays unread. Every bound letter goes through `assignValue` with `"true"`, so `Alt`
+  activation, optional and list semantics, `seen[si]`, validation and the builtin `-h` behave exactly as separate
+  `-r -v -f`. A missing letter is `UnknownFlag` with `diag.token` set and `diag.short` set only for printable ASCII;
+  `diag.unknown` stays `null` because a cluster letter has no candidate worth suggesting. A letter resolves at most
+  once: `checkDuplicates` keeps `short` unique per level and `checkChainFlagNames` along the active chain, so no
+  priority is needed.
 - Validation functions share the signature `fn (std.mem.Allocator, T) std.mem.Allocator.Error!?String`: return `null` on
   success, an allocated error message string on failure. See `Validate.stringNotEmpty` / `Validate.intNotZero(u8)` (a
   per-integer factory).
@@ -261,8 +279,9 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   `?Sub(c.Cmd, subApp(app, c)).View` field per command after the Alt fields, named `c.view_field`; parsing hands off to
   `Sub(...).parseInnerHelp` and assigns the sub-View directly (no tagged union). Handoff also passes an ancestor chain
   (`Ancestor`/`ParseFrame`/ `ancestorFns`, nearest-first with an `up` link): a flag token that misses the sub's own
-  specs is retried against each ancestor's `assignLongFlag`/ `assignShortFlag`, so `app sub --root-flag` assigns into
-  the ancestor's `View`, consistent with the merged help and the chain uniqueness rule. Duplicate command wire names or
+  specs is retried against each ancestor's `assignLongFlag`/ `assignShortFlag` (and each cluster letter against
+  `assignShortClusterLetter`, through `Ancestor.assign_short_cluster`), so `app sub --root-flag` assigns into the
+  ancestor's `View`, consistent with the merged help and the chain uniqueness rule. Duplicate command wire names or
   synonyms at a level and command-field names colliding with a spec are compile errors (`checkCommandNames` /
   `checkCommandFieldNames`); `CommandMeta.synonym` is an alternative wire name for the same command, so it shares the
   level's name namespace (it may neither shadow another command nor repeat its own primary name) and the handoff matches
@@ -486,11 +505,15 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   lower Levenshtein distance, then `.edit` over `.prefix`, then first-declared; the threshold is `suggestMaxDistance` (0
   for length ≤ 2, 1 ≤ 5, 2 ≤ 10, else `~L/4`); prefix completions (`suggestIsPrefix`) require a body of length ≥ 2 and a
   unique completion. The injected builtin help flag is a normal candidate. Tokens consumed after the `--` terminator
-  pass `suggest = false` (the user declared them data, not typos).
+  pass `suggest = false` (the user declared them data, not typos). A cluster failure never probes: its facts live in
+  `Diag.short` (the offending letter, `null` when it is not printable ASCII) and `Diag.cluster_value` (a combination
+  carried `=value`), `Diag.unknown` stays `null`, and `Diag.deinit` still frees only `message`.
 - `HelpData.error_text` (optional) leads `renderCompact`'s view, wrapped in the `HelpStyle.error_msg` category (scheme
   `usage.error_msg`). `printFailureExit` builds the diagnostic block once (`buildErrorText` from
-  `Diag.field`/`token`/`message`/`unknown` and the locale's four `Diag` templates; the prefix lives inside each
-  template, the validation message is only wrapped by the `message` template, and suggestion spelling stays structural),
+  `Diag.field`/`token`/`short`/`cluster_value`/`message`/`unknown` and the locale's six `Diag` templates; a cluster
+  token replaces the `field_invalid`/`token_invalid` lines with one cluster line and keeps `field`/`token` as data only;
+  the prefix lives inside each template, the validation message is only wrapped by the `message` template, and
+  suggestion spelling stays structural),
   passes it to `failureHelpText` (the merged failure page plus the block) for the `.compact` renderer, and otherwise
   prints the block standalone (`printDiagnosticsStandalone`); a failed render or diagnostic build falls back to the
   standalone lines so diagnostics are never lost.
