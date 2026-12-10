@@ -1870,7 +1870,7 @@ fn fillRowRight(
         if (parts.items.len > 0) try parts.append(arena, sep);
         try parts.append(arena, .{ .text = locale.meta.default_value, .style = .plain });
         try parts.append(arena, .{ .text = dv, .style = .flags_value });
-        try parts.append(arena, .{ .text = ".", .style = .plain });
+        try parts.append(arena, .{ .text = locale.meta.sentence_end, .style = .plain });
     }
     if (inline_form and row.values.len > 0) {
         if (parts.items.len > 0) try parts.append(arena, sep);
@@ -1879,7 +1879,7 @@ fn fillRowRight(
             if (i != 0) try parts.append(arena, .{ .text = ", ", .style = .plain });
             try parts.append(arena, .{ .text = v.name, .style = .flags_value });
         }
-        try parts.append(arena, .{ .text = ".", .style = .plain });
+        try parts.append(arena, .{ .text = locale.meta.sentence_end, .style = .plain });
     }
     return parts.items;
 }
@@ -1925,7 +1925,7 @@ fn appendSpaces(
 /// per branch at `h + 4`, names padded to the longest name in the block.
 /// Branches whose help resolved to empty print only their name; a branch help
 /// wraps with its continuation column at the start of that help text. There is
-/// no trailing period here; it belongs to the single-line form.
+/// no terminator here; `sentence_end` belongs to the single-line form.
 fn appendValuesBlock(
     out: *std.ArrayList(u8),
     allocator: std.mem.Allocator,
@@ -12500,6 +12500,19 @@ test "M45: string list defaults render verbatim" {
         \\
     ;
     try std.testing.expectEqualStrings(expected, h);
+}
+
+test "M45: a list default clause ends with the locale's sentence end" {
+    var data = try M45Help.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+
+    const zh = I18n.zh.withUser(.{});
+    const h = try data.renderCompact(&zh, std.testing.allocator);
+    defer std.testing.allocator.free(h);
+
+    try std.testing.expect(std.mem.indexOf(u8, h, "Include paths. 默认值： x, y。") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h, "Empty. 默认值： \"\"。") != null);
+    try std.testing.expect(std.mem.indexOf(u8, h, "y.\n") == null);
 }
 
 test "M45: an empty list and one empty element render alike" {

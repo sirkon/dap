@@ -63,6 +63,7 @@ const english: I18n.Locale = .{
         .flags_placeholder = "[flags]",
         .possible_values = "Possible values: ",
         .default_value = "Default value: ",
+        .sentence_end = ".",
     },
     .builtin = .{
         .help = "Show context-sensitive help.",
@@ -101,6 +102,7 @@ pub const I18n = struct {
 
             possible_values: String, // includes its own trailing space
             default_value: String, // includes its own trailing space
+            sentence_end: String, // terminates the value clauses, no space
         };
 
         /// This struct is for static guarantees only. It is only used
@@ -341,6 +343,7 @@ pub const I18n = struct {
             .flags_placeholder = "[флаги]",
             .possible_values = "Возможные значения: ",
             .default_value = "Значение по умолчанию: ",
+            .sentence_end = ".",
         },
         .builtin = .{
             .help = "Показать справку по контексту.",
@@ -366,6 +369,7 @@ pub const I18n = struct {
             .flags_placeholder = "[选项]",
             .possible_values = "可能的值： ",
             .default_value = "默认值： ",
+            .sentence_end = "。",
         },
         .builtin = .{
             .help = "显示上下文相关帮助。",
@@ -391,6 +395,7 @@ pub const I18n = struct {
             .flags_placeholder = "[opciones]",
             .possible_values = "Valores posibles: ",
             .default_value = "Valor predeterminado: ",
+            .sentence_end = ".",
         },
         .builtin = .{
             .help = "Mostrar ayuda contextual.",
@@ -416,6 +421,7 @@ pub const I18n = struct {
             .flags_placeholder = "[opzioni]",
             .possible_values = "Valori possibili: ",
             .default_value = "Valore predefinito: ",
+            .sentence_end = ".",
         },
         .builtin = .{
             .help = "Mostra la guida contestuale.",
@@ -441,6 +447,7 @@ pub const I18n = struct {
             .flags_placeholder = "[options]",
             .possible_values = "Valeurs possibles : ",
             .default_value = "Valeur par défaut : ",
+            .sentence_end = ".",
         },
         .builtin = .{
             .help = "Afficher l'aide contextuelle.",
@@ -466,6 +473,7 @@ pub const I18n = struct {
             .flags_placeholder = "[Optionen]",
             .possible_values = "Mögliche Werte: ",
             .default_value = "Standardwert: ",
+            .sentence_end = ".",
         },
         .builtin = .{
             .help = "Kontextbezogene Hilfe anzeigen.",
@@ -491,6 +499,7 @@ pub const I18n = struct {
             .flags_placeholder = "[플래그]",
             .possible_values = "가능한 값: ",
             .default_value = "기본값: ",
+            .sentence_end = ".",
         },
         .builtin = .{
             .help = "상황에 맞는 도움말을 표시합니다.",
@@ -516,6 +525,7 @@ pub const I18n = struct {
             .flags_placeholder = "[フラグ]",
             .possible_values = "可能な値: ",
             .default_value = "デフォルト値: ",
+            .sentence_end = "。",
         },
         .builtin = .{
             .help = "状況に応じたヘルプを表示します。",
@@ -713,9 +723,13 @@ test "every prefilled locale carries the value clauses" {
     inline for (locales) |loc| {
         try std.testing.expect(loc.meta.possible_values.len != 0);
         try std.testing.expect(loc.meta.default_value.len != 0);
+        try std.testing.expect(loc.meta.sentence_end.len != 0);
     }
     try std.testing.expectEqualStrings("Possible values: ", english.meta.possible_values);
     try std.testing.expectEqualStrings("Default value: ", english.meta.default_value);
+    try std.testing.expectEqualStrings(".", english.meta.sentence_end);
+    try std.testing.expectEqualStrings("。", I18n.zh.meta.sentence_end);
+    try std.testing.expectEqualStrings("。", I18n.ja.meta.sentence_end);
 }
 
 // Malformed `Diag` templates are compile errors, verified by enabling them

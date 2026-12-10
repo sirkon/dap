@@ -367,8 +367,9 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   `defaultEntries`/`defaultKeys`) before the `Base` namespace, so every level can reach them. There is no `I18n.en`, no
   `Translations` type and no runtime `build` step, and it is not a fallback for a configured locale. A declaration with
   nothing registered renders byte-identically to the old English output.
-- `I18n.Locale` and `I18n.Builder` are immutable comptime values. `Meta` requires `possible_values` and `default_value`
-  (each including its trailing space) and `Builtin` holds only `help`, so `Locale.withUser` replaces the user map with
+- `I18n.Locale` and `I18n.Builder` are immutable comptime values. `Meta` requires `possible_values`, `default_value`
+  (each including its trailing space) and `sentence_end` (the terminator of both value clauses, `"."` in English and
+  `"。"` in Chinese and Japanese) and `Builtin` holds only `help`, so `Locale.withUser` replaces the user map with
   the single `builtin_help` pair from that template plus the anonymous struct's fields; every field name is
   syntax-checked and a builtin name is rejected. `Builder.init` seeds `""` -> default and copies the required keys;
   `Builder.append(lang, locale)` is comptime and rejects an empty or duplicate tag, an invalid locale
@@ -399,12 +400,13 @@ Checks: `zig build test`, `zig test src/dap.zig`, `zig test src/compose.zig`, `z
   non-null key through the locale with `resolve`; a missing key is `error.UnknownTranslationKey`, never the literal.
   Structural headings/placeholders come from `locale.meta`; named `Group` headings stay literal. `renderCompact` renders
   a kong-style two-column layout inline, applying the scheme after all column widths have been measured on the raw text.
-  Enumeration values print as a single "Possible values: a, b." clause when a row has at most four branches and none
-  declares help, otherwise as a block at `H + 2`/`H + 4` with names padded to the longest branch, no trailing dot, and
-  branch help resolved per locale; `H` is `2 + left_size + 4` and the block never widens the left column. Arguments
-  print a `Default value: <value>.` clause in both forms, and so does a defaulted variadic flag. Branch names and
-  default values are highlighted `flags_value`. `HelpError` is `Allocator.Error || I18n.Error`. Nothing help-related
-  runs unless one of those is called.
+  Enumeration values print as a single "Possible values: a, b" clause closed by `Meta.sentence_end` when a row has at
+  most four branches and none declares help, otherwise as a block at `H + 2`/`H + 4` with names padded to the longest
+  branch, no terminator, and branch help resolved per locale; `H` is `2 + left_size + 4` and the block never widens the
+  left column. Arguments print a `Default value: <value>` clause in both forms, and so does a defaulted variadic flag;
+  both clauses end with `locale.meta.sentence_end`, so a Chinese page closes them with `。`, never an ASCII dot. Branch
+  names and default values are highlighted `flags_value`. `HelpError` is `Allocator.Error || I18n.Error`. Nothing
+  help-related runs unless one of those is called.
 - Help is _context-sensitive_. A `-h`/`--help` anywhere in the active command chain is detected by `helpRequested` (a
   comptime walk of the View command fields); `parseInnerHelp` carries an `ancestor_help` flag through the handoff so a
   help token before the commands is honoured too, and Phase 2 of every `parseInner` early-returns on it, bypassing all
