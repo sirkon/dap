@@ -40,8 +40,8 @@ The `build.zig` wiring, the generated namespace and its full contract are in
 
 ## A flat CLI
 
-A download tool with a `-l/--login` option that falls back to `$USER`, a checked integer option, a required file
-argument, and the always-present `--help`:
+A download tool with a `-l/--login` option that falls back to `$USER`, a checked integer option, a repeatable
+`-r/--retry` option, a required file argument, a greedy list of record ids, and the always-present `--help`:
 
 ```zig
 const std = @import("std");
@@ -60,9 +60,17 @@ const def = .{
         .validation = dap.Validate.intNotZero(u8),
         .help = "Verbosity level.",
     },
+    .retry = dap.Flag([]u32){
+        .short = "r",
+        .default = dap.defaultValue([]u32, &.{}),
+        .help = "Retry delay in seconds, one per occurrence.",
+    },
     .path = dap.Argument([]const u8){
         .validation = dap.Validate.stringNotEmpty,
         .help = "Path of the file to download.",
+    },
+    .ids = dap.Argument([]u64){
+        .help = "Record ids to fetch, at least one.",
     },
 };
 
@@ -81,19 +89,38 @@ pub fn main(init: std.process.Init) !void {
     // `argv[1..]` is pure payload: no binary name, no skipped token.
     const cli = try CLI.parse(arena, init, null, argv[1..], &diag);
 
-    std.debug.print("{s} level={d} {s}\n", .{ cli.login, cli.level, cli.path });
+    std.debug.print("{s} level={d} retries={d} {s} ids={d}\n", .{
+        cli.login, cli.level, cli.retry.len, cli.path, cli.ids.len,
+    });
 }
 ```
 
 ```sh
-$ api-downloader -l alice report.json
+$ api-downloader -l alice report.json 12 34
+$ api-downloader -l alice -r 5 -r 10 report.json 12 34
 $ api-downloader --help
 ```
 
-`CLI.View` mirrors the declaration: `cli.login` is a `[]const u8`, `cli.level` a `u8`, `cli.path` a `[]const u8`, each
-already decoded and validated. A bad value prints a diagnostic plus the relevant help page to stderr and exits non-zero;
-`-h`/`--help` prints help and exits cleanly. A successful parse returns a `View` you own, and an arena frees it in one
-go.
+`CLI.View` mirrors the declaration: `cli.login` is a `[]const u8`, `cli.level` a `u8`, `cli.retry` a `[]u32`,
+`cli.path` a `[]const u8` and `cli.ids` a `[]u64`, each already decoded and validated. A bad value prints a diagnostic
+plus the relevant help page to stderr and exits non-zero; `-h`/`--help` prints help and exits cleanly. A successful parse
+returns a `View` you own, and an arena frees it in one go.
+
+A value type may be wrapped in a mutable slice: `[]u64`, `[]bool`, `[]<Enumeration>` or a list of a custom type. A list
+flag accumulates one element per occurrence (`-r 5 -r 10`), and a list argument is greedy and saturates its slot, so it
+must be the last argument; `--` still feeds it, while `-1` stays a flag token, so negative values need `-- -1`.
+`[]const u8` is the string value, so a repeatable string option is spelled `dap.StringList` (`[][]const u8`), the one
+permitted level of slices; any other nesting is a compile error, so `[][]u64` and `[]const []const u8` are rejected.
+A list with no default is required, `dap.Optional(dap.Flag([]u64))` keeps "absent" distinct from "empty", and
+`dap.defaultValue([]u64, &.{})` spells "zero or more". Only a direct default is supported: an `.env` default on a list is
+a compile error.
+
+A boolean is accepted as `true`, `false`, `1`, `0`, `yes`, `no`, `on` or `off`, ASCII case-insensitive, wherever a bool
+value is decoded: a bare `--switch`, `--switch=VALUE`, `-s=VALUE` and a positional bool token. A bool flag still never
+consumes the following token, and an empty `--switch=` is invalid.
+
+The bundled example app cannot show a variadic argument: its root level declares commands, and a declaration may not mix
+commands with positional arguments.
 
 Help texts read as sentences, so each `.help` literal ends with a period. Leave the existing punctuation alone when the
 text already ends with `!`, `?`, `...`, a Unicode ellipsis (`…`), or a Unicode/full-width period (`。`, `．`).
@@ -258,7 +285,7 @@ Everything below is specified in detail in [AGENTS-SDK.md](./AGENTS-SDK.md).
 | Alternatives        | `Alt` branches with typed nullable unions, `VariantNamed` tags, conflict detection                                       | [§3.7](./AGENTS-SDK.md#37-alt-and-variantnamed)            |
 | Subcommands         | nested `Command`, synonyms, typed dispatch via `CLI.command`, global flag names, `--` terminator                         | [§3.8](./AGENTS-SDK.md#38-commandmeta-def-and-commandmeta) |
 | Composition         | `Compose.shift` prefixing and short-name stripping, `Compose.concat` merging, compile-time clashes                       | [§3.9](./AGENTS-SDK.md#39-composition)                     |
-| Value types         | builtin integers, floats and strings, plus any type with `decode`/`encode`/`deinit`                                      | [§4](./AGENTS-SDK.md#4-value-types)                        |
+| Value types         | builtin integers, floats and strings, mutable slices `[]T` of them, plus any custom type with `decode`/`encode`/`deinit` | [§4](./AGENTS-SDK.md#4-value-types)                        |
 | Enumerations        | fixed wire-name sets via `Enumeration`, per-value help, completion candidates                                            | [§4.3](./AGENTS-SDK.md#43-enumerationt-and-enum)           |
 | Validation          | `Validate.stringNotEmpty`, `Validate.intNotZero`, custom validators over wire, env and default values                    | [§11](./AGENTS-SDK.md#11-validation)                       |
 | Diagnostics         | `Diag` messages, offending token and field, Levenshtein typo suggestions, failure exit behavior                          | [§7](./AGENTS-SDK.md#7-errors-and-diagnostics)             |

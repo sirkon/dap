@@ -269,22 +269,57 @@ fn effectiveWidth(configured: usize, file: std.Io.File, environ: ?std.process.En
 /// String cause I'm bored of it.
 pub const String = []const u8;
 
+/// A list of strings: `[]String`, the one supported nested list.
+pub const StringList = [][]const u8;
+
+/// The stored payload of a direct default: a list value spells it as a comptime
+/// `[]const Element`, so `&.{ 1, 2 }` coerces into it; every other type keeps
+/// its own shape.
+fn DefaultPayload(comptime T: type) type {
+    return if (isListType(T)) []const listElement(T) else T;
+}
+
 /// Default value representation. Can be set up directly in an app, can refer an environment value.
 /// The list of sources will probably be extended.
+///
+/// A list value (`[]T`, mutable; see [`Flag`]) carries its direct default as a
+/// `[]const T` slice of elements. An environment default on a list is a
+/// compile error, since a list has no wire shape to split. A `[]String` value
+/// spells its default as `[]const []const u8`:
+///
+/// ```
+/// .include = dap.Flag(dap.StringList){
+///     .long = "include",
+///     .default = dap.defaultValue(dap.StringList, &.{ "a", "b" }),
+/// },
+/// ```
 pub fn Default(comptime T: type) type {
     return struct {
-        direct: ?T = null,
+        direct: ?DefaultPayload(T) = null,
         env: ?String = null,
     };
 }
 
 /// Shortcut for `Default(T){ .direct = vT }`.
-pub fn defaultValue(comptime T: type, vT: T) Default(T) {
+///
+/// A list value carries its default as a slice of elements, so
+/// `dap.defaultValue([]u64, &.{ 1, 2 })` type checks and
+/// `dap.defaultValue([]u64, &.{})` spells "zero or more". A string list works
+/// the same way (`dap.defaultValue(dap.StringList, &.{ "a", "b" })`). The slice
+/// is copied into owned memory when it is installed in the view.
+pub fn defaultValue(comptime T: type, vT: DefaultPayload(T)) Default(T) {
     return .{ .direct = vT };
 }
 
 /// Declaration form for flags.
 /// Wrap the value in [`Optional`] to make the generated field optional.
+///
+/// `T` may be a mutable slice `[]E` of a supported element type, which makes
+/// the flag variadic: it accumulates one element per occurrence and the view
+/// field is `[]E`. The slice must be mutable because every append reallocates,
+/// `[]const E` is rejected and `[]const u8` stays the string value. One level
+/// of string slices is allowed (`[]String`, aliased as [`StringList`]); any
+/// other nesting is a rejected nested list.
 ///
 /// Boolean flags are always optional: an omitted bool flag is `false` and a
 /// `true` direct default is a compile error. Use a negative long name
@@ -361,6 +396,12 @@ pub fn Group(comptime def: anytype, comptime name: String) type {
 /// Unlike flags, arguments are always required. This can be avoided with default values in case
 /// of the single argument with a default value. There's a limitation: only the last argument can have
 /// a default value.
+///
+/// `T` may be a mutable slice `[]E` of a supported element type, which makes
+/// the argument variadic: it captures every bare token from its slot on, so it
+/// too must be the last argument. The `[]const E` and nesting rules from
+/// [`Flag`] apply: one level of string slices (`[]String`, [`StringList`]) is
+/// allowed, any other nesting is rejected.
 pub fn Argument(comptime T: type) type {
     return struct {
         pub const dap_kind: Kind = .argument;
@@ -983,6 +1024,10 @@ pub const HelpData = struct {
         /// non-enumeration types and for an empty `Enumeration`. Owned by
         /// this entry; `usage_alts` shallow copies never free it.
         values: []Value = &.{},
+        /// True when the value type is a list: the key and the usage fragment
+        /// carry a trailing `...`, and a declared default renders as a clause
+        /// instead of replacing the key's placeholder.
+        variadic: bool = false,
     };
 
     /// A single positional argument entry.
@@ -1002,6 +1047,9 @@ pub const HelpData = struct {
         /// non-enumeration types and for an empty `Enumeration`. Owned by
         /// this entry.
         values: []Value = &.{},
+        /// True when the value type is a list: the usage fragment and the
+        /// section key carry a trailing `...`.
+        variadic: bool = false,
     };
 
     /// Flags sharing a `Group` name, or the ungrouped flags (`name == null`).
@@ -1223,7 +1271,7 @@ pub const HelpData = struct {
                 // token so the whole `--flag=` run is highlighted continuously.
                 try appendHelpStyled(&out, allocator, hl, .usage_required_name, try flagKeyToken(arena, o));
                 if (o.takes_value) {
-                    try appendHelpStyled(&out, allocator, hl, .usage_required_value, try flagPlaceholder(arena, o));
+                    try appendHelpStyled(&out, allocator, hl, .usage_required_value, try flagValueToken(arena, o));
                 }
             }
         }
@@ -1246,10 +1294,7 @@ pub const HelpData = struct {
         for (arg_order) |gi| {
             for (self.arg_groups[gi].args) |a| {
                 try out.append(allocator, ' ');
-                const token = if (a.default == null)
-                    try std.fmt.allocPrint(arena, "<{s}>", .{a.name})
-                else
-                    try std.fmt.allocPrint(arena, "[<{s}>]", .{a.name});
+                const token = try argTokenString(arena, a);
                 try appendHelpStyled(&out, allocator, hl, .usage_argument, token);
             }
         }
@@ -1301,10 +1346,7 @@ pub const HelpData = struct {
             for (arg_order) |gi| {
                 for (self.arg_groups[gi].args) |a| {
                     var left: std.ArrayList(HelpSegment) = .empty;
-                    const token = if (a.default == null)
-                        try std.fmt.allocPrint(arena, "<{s}>", .{a.name})
-                    else
-                        try std.fmt.allocPrint(arena, "[<{s}>]", .{a.name});
+                    const token = try argTokenString(arena, a);
                     try left.append(arena, .{ .text = token, .style = .args });
                     rows[ri] = .{
                         .left = left.items,
@@ -1347,8 +1389,15 @@ pub const HelpData = struct {
                     }
                     try left.append(arena, .{ .text = try flagKeyToken(arena, o), .style = .flags_name });
                 }
+                var default_clause: ?[]const u8 = null;
                 if (o.takes_value) {
-                    if (o.default) |d| {
+                    if (o.variadic) {
+                        // A variadic flag always advertises the placeholder and
+                        // its repetition; a declared default moves into the
+                        // `Default value:` clause so the key keeps both.
+                        try left.append(arena, .{ .text = try flagValueToken(arena, o), .style = .flags_value });
+                        default_clause = o.default;
+                    } else if (o.default) |d| {
                         try left.append(arena, .{ .text = d, .style = .flags_value });
                     } else {
                         try left.append(arena, .{ .text = try flagPlaceholder(arena, o), .style = .flags_value });
@@ -1358,6 +1407,7 @@ pub const HelpData = struct {
                     .left = left.items,
                     .help = try resolve(locale, o.i18n, o.help),
                     .values = try fillRowsValues(arena, locale, o.values),
+                    .default_clause = default_clause,
                 };
             }
             sections[si] = .{ .heading = group.name orelse locale.meta.flags, .rows = rows, .is_flags = true };
@@ -1526,7 +1576,7 @@ const HelpValue = struct {
 /// segments so column widths are measured on the plain text; the highlight
 /// codes are applied only when the row is emitted. `values` holds the
 /// enumeration branches, rendered either inline or as a block below the row.
-/// `default_clause` holds an argument's rendered default value (the clause
+/// `default_clause` holds a row's rendered default value (the clause
 /// label is emitted separately), never a prerendered sentence.
 const HelpRow = struct {
     left: []const HelpSegment,
@@ -1794,7 +1844,7 @@ fn appendWrappedSegments(
     try emitter.close();
 }
 
-/// Build the right-hand fragments of one row: the help text, an argument's
+/// Build the right-hand fragments of one row: the help text, the row's
 /// default clause and the inline values clause, separated by single spaces.
 /// Each fragment carries its own style, so highlighting never leaks across a
 /// line break.
@@ -1989,6 +2039,26 @@ fn flagKeyToken(arena: std.mem.Allocator, o: HelpData.Flag) std.mem.Allocator.Er
         try std.fmt.allocPrint(arena, "--{s}", .{o.name});
 }
 
+/// The printable value segment of one flag: its placeholder, plus a trailing
+/// `...` when the value is a list. Borrowed when the declaration supplies an
+/// override, so the caller must not free the result.
+fn flagValueToken(arena: std.mem.Allocator, o: HelpData.Flag) std.mem.Allocator.Error![]const u8 {
+    const placeholder = try flagPlaceholder(arena, o);
+    if (!o.variadic) return placeholder;
+    return try std.fmt.allocPrint(arena, "{s}...", .{placeholder});
+}
+
+/// The printable token of one positional argument: `<NAME>`, or `[<NAME>]`
+/// when it declares a default, plus a trailing `...` when the value is a list.
+fn argTokenString(arena: std.mem.Allocator, a: HelpData.Argument) std.mem.Allocator.Error![]const u8 {
+    const bracketed = if (a.default == null)
+        try std.fmt.allocPrint(arena, "<{s}>", .{a.name})
+    else
+        try std.fmt.allocPrint(arena, "[<{s}>]", .{a.name});
+    if (!a.variadic) return bracketed;
+    return try std.fmt.allocPrint(arena, "{s}...", .{bracketed});
+}
+
 /// Append one flag's usage fragment, `--name` or `--name=VALUE`, to `out`
 /// with the name/value segments highlighted using the usage required-flag
 /// tokens. The dashes and the assignment sign are folded into the name token
@@ -2002,7 +2072,7 @@ fn appendFlagUsage(
 ) std.mem.Allocator.Error!void {
     try appendHelpStyled(out, allocator, hl, .usage_required_name, try flagKeyToken(arena, o));
     if (o.takes_value) {
-        try appendHelpStyled(out, allocator, hl, .usage_required_value, try flagPlaceholder(arena, o));
+        try appendHelpStyled(out, allocator, hl, .usage_required_value, try flagValueToken(arena, o));
     }
 }
 
@@ -3357,10 +3427,12 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
         }
 
         /// Build the branch list of an enumeration-valued spec, duplicating
-        /// every string. Non-enumeration types and an empty `Enumeration`
-        /// yield an empty slice. An empty key means "no translation".
+        /// every string. The branches come from the spec's value type, so a
+        /// list of an enumeration renders its elements. Non-enumeration types
+        /// and an empty `Enumeration` yield an empty slice. An empty key means
+        /// "no translation".
         fn fillValues(allocator: std.mem.Allocator, comptime s: Spec) std.mem.Allocator.Error![]HelpData.Value {
-            const T = s.vtype;
+            const T = specValueType(s);
             if (@typeInfo(T) != .@"struct") return &.{};
             if (!@hasDecl(T, "names") or !@hasDecl(T, "helps") or
                 !@hasDecl(T, "help_i18n")) return &.{};
@@ -3421,7 +3493,7 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             if (s.i18n) |k| oi18n = try allocator.dupe(u8, k);
             const ovalues = try fillValues(allocator, s);
             errdefer freeValues(allocator, ovalues);
-            return .{ .name = oname, .short = oshort, .shortonly = s.shortonly, .value_placeholder = oplaceholder, .help = ohelp, .default = odefault, .takes_value = s.vtype != bool, .alt = oalt, .alt_branch = obranch, .optional = s.optional, .i18n = oi18n, .values = ovalues };
+            return .{ .name = oname, .short = oshort, .shortonly = s.shortonly, .value_placeholder = oplaceholder, .help = ohelp, .default = odefault, .takes_value = s.vtype != bool, .alt = oalt, .alt_branch = obranch, .optional = s.optional, .i18n = oi18n, .values = ovalues, .variadic = isListType(s.vtype) };
         }
 
         /// Render one positional argument entry into `HelpData`.
@@ -3438,16 +3510,36 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
             if (s.i18n) |k| ai18n = try allocator.dupe(u8, k);
             const avalues = try fillValues(allocator, s);
             errdefer freeValues(allocator, avalues);
-            return .{ .name = aname, .help = ahelp, .default = adefault, .i18n = ai18n, .values = avalues };
+            return .{ .name = aname, .help = ahelp, .default = adefault, .i18n = ai18n, .values = avalues, .variadic = isListType(s.vtype) };
         }
 
         /// Render a spec's default value into an owned string: the direct
-        /// value when declared (a custom type renders through `encode`),
-        /// otherwise `$NAME` for an environment-only default, otherwise
-        /// `null`. An empty value renders as `""` so it stays visible.
+        /// value when declared (a list renders its elements joined with `", "`,
+        /// a custom type renders through `encode`), otherwise `$NAME` for an
+        /// environment-only default, otherwise `null`. An empty value renders
+        /// as `""` so it stays visible.
         fn renderDefault(allocator: std.mem.Allocator, comptime s: Spec) std.mem.Allocator.Error!?String {
             if (s.default) |d| {
-                const rendered: String = if (s.vtype == String)
+                const rendered: String = if (comptime isListType(s.vtype)) blk: {
+                    const E = listElement(s.vtype);
+                    const src: []const E = d.get([]const E);
+                    var buf: std.ArrayList(u8) = .empty;
+                    errdefer buf.deinit(allocator);
+                    for (src, 0..) |value, k| {
+                        if (k != 0) try buf.appendSlice(allocator, ", ");
+                        const one: String = one: {
+                            if (comptime @typeInfo(E) == .@"struct") {
+                                var tmp: E = value;
+                                break :one try tmp.encode(allocator);
+                            }
+                            if (comptime isStringSlice(E)) break :one try allocator.dupe(u8, value);
+                            break :one try std.fmt.allocPrint(allocator, "{}", .{value});
+                        };
+                        defer allocator.free(one);
+                        try buf.appendSlice(allocator, one);
+                    }
+                    break :blk try buf.toOwnedSlice(allocator);
+                } else if (s.vtype == String)
                     try allocator.dupe(u8, d.get([]const u8))
                 else if (@typeInfo(s.vtype) == .@"struct") blk: {
                     var tmp: s.vtype = d.get(s.vtype);
@@ -3971,10 +4063,19 @@ pub fn generate(comptime app: App, comptime def: anytype) type {
                 return error.TooManyArguments;
             }
             inline for (all_specs, 0..) |s, si| {
-                if (s.kind == .argument and args_before[si] == pos.* and !seen[si]) {
-                    try assignValue(s, View, allocator, v, seen, si, tok, diag);
-                    pos.* += 1;
-                    return;
+                if (s.kind == .argument and args_before[si] == pos.*) {
+                    if (comptime s.variadic) {
+                        // A variadic slot saturates: every bare token keeps
+                        // landing in it, so `pos` never advances past it.
+                        try appendValue(s.vtype, allocator, &@field(v, s.name), !seen[si], tok, diag, s.name);
+                        seen[si] = true;
+                        return;
+                    }
+                    if (!seen[si]) {
+                        try assignValue(s, View, allocator, v, seen, si, tok, diag);
+                        pos.* += 1;
+                        return;
+                    }
                 }
             }
             if (diag) |d| {
@@ -4169,6 +4270,9 @@ const Spec = struct {
     arg_name: ?String = null,
     required: bool,
     optional: bool = false,
+    /// True when the value type is a list: a flag accumulates one element per
+    /// occurrence, an argument accumulates bare tokens.
+    variadic: bool = false,
     default: ?DefaultRepr,
     default_env: ?String,
     validation: ?*const anyopaque,
@@ -4301,12 +4405,56 @@ fn declCompletion(comptime T: type, inst: T) ?completion_mod.Completion.Predicto
     return null;
 }
 
+/// True when `T` is a list: a slice whose element type is not `u8`. A `u8`
+/// slice stays a single-string value, so `[]const u8` (the `String` value
+/// type) and a mutable `[]u8` are not lists.
+fn isListType(comptime T: type) bool {
+    if (@typeInfo(T) != .pointer) return false;
+    const p = @typeInfo(T).pointer;
+    return p.size == .slice and p.child != u8;
+}
+
+/// True for a `u8` slice: the `String` value (`[]const u8`) or a mutable
+/// `[]u8`. It is the only pointer element a list may have, so `[][]const u8`
+/// and `[][]u8` are lists of strings while every other nesting stays rejected.
+fn isStringSlice(comptime T: type) bool {
+    if (@typeInfo(T) != .pointer) return false;
+    const p = @typeInfo(T).pointer;
+    return p.size == .slice and p.child == u8;
+}
+
+/// The element type of a list. Callers guard with `isListType`; a type that is
+/// not a list has no element.
+fn listElement(comptime T: type) type {
+    return @typeInfo(T).pointer.child;
+}
+
+/// The type a wire token decodes into: the element type for a list, `T`
+/// otherwise.
+fn decodedType(comptime T: type) type {
+    return if (isListType(T)) listElement(T) else T;
+}
+
+/// The type a spec's value decodes into: the element type for a variadic
+/// spec, `vtype` otherwise. Consumers that reason about an element rather than
+/// a wire token (enumeration values, predictors) must use this, not `vtype`.
+fn specValueType(comptime s: Spec) type {
+    return decodedType(s.vtype);
+}
+
 fn isDecodable(comptime T: type) bool {
     if (T == bool) return true;
     if (T == String) return true;
     switch (@typeInfo(T)) {
         .int, .float => return true,
-        .pointer => |p| return p.size == .slice and p.child == u8,
+        .pointer => |p| {
+            if (p.size != .slice) return false;
+            if (p.child == u8) return true; // String / []u8
+            if (p.attrs.@"const") return false; // rejected with a targeted message
+            if (isStringSlice(p.child)) return true; // `[]String`: one level of string slices
+            if (@typeInfo(p.child) == .pointer) return false; // one level of slices only
+            return isDecodable(p.child);
+        },
         .@"struct" => return @hasDecl(T, "decode") and @hasDecl(T, "encode") and @hasDecl(T, "deinit"),
         else => return false,
     }
@@ -4318,9 +4466,14 @@ fn isEnumerationType(comptime T: type) bool {
 
 const DecodeIntoTError = DecodeError || std.mem.Allocator.Error;
 
+/// Decode the accepted boolean spellings: `true`/`false`, `1`/`0`,
+/// `yes`/`no` and `on`/`off`, ASCII case-insensitive. Every other token,
+/// including the empty one, is `InvalidWire`.
 fn decodeBool(data: []const u8) DecodeError!bool {
-    if (std.mem.eql(u8, data, "true") or std.mem.eql(u8, data, "1")) return true;
-    if (std.mem.eql(u8, data, "false") or std.mem.eql(u8, data, "0")) return false;
+    const yes = [_][]const u8{ "true", "1", "yes", "on" };
+    const no = [_][]const u8{ "false", "0", "no", "off" };
+    inline for (yes) |s| if (std.ascii.eqlIgnoreCase(data, s)) return true;
+    inline for (no) |s| if (std.ascii.eqlIgnoreCase(data, s)) return false;
     return error.InvalidWire;
 }
 
@@ -4364,6 +4517,10 @@ fn deinitValue(comptime T: type, allocator: std.mem.Allocator, val: *T) void {
                     for (val.*) |*el| el.deinit(allocator);
                     allocator.free(val.*);
                 },
+                .pointer => {
+                    for (val.*) |*el| deinitValue(p.child, allocator, el);
+                    allocator.free(val.*);
+                },
                 else => allocator.free(val.*),
             }
         },
@@ -4392,22 +4549,20 @@ fn specViewType(comptime s: Spec) type {
     return if (s.optional) ?s.vtype else s.vtype;
 }
 
-/// Assign a normalized direct (comptime) default to `out`. String slices are
-/// copied with the caller's allocator so ownership stays uniform with values
-/// decoded from the wire. A custom struct default is routed through an
-/// `encode`/`decode` roundtrip so the value left in `out` is fully owned by
-/// `allocator`: a verbatim copy would put comptime slices under a `deinit`
-/// that frees them.
-fn assignDirectDefault(comptime T: type, allocator: std.mem.Allocator, d: DefaultRepr, out: *T) DecodeIntoTError!void {
+/// Copy one comptime default value into `out` so the result is owned by
+/// `allocator`: strings are duplicated, custom structs roundtrip through
+/// `encode`/`decode`, scalars are copied.
+fn copyElement(comptime T: type, allocator: std.mem.Allocator, value: T, out: *T) DecodeIntoTError!void {
     switch (@typeInfo(T)) {
         .pointer => |p| {
             if (p.size == .slice and p.child == u8) {
-                out.* = try allocator.dupe(u8, d.get([]const u8));
+                out.* = try allocator.dupe(u8, value);
                 return;
             }
+            unreachable; // only string lists are allowed; other nested lists are rejected at comptime
         },
         .@"struct" => {
-            var tmp: T = d.get(T);
+            var tmp: T = value;
             const wire = try tmp.encode(allocator);
             defer allocator.free(wire);
             out.* = try T.decode(allocator, wire);
@@ -4415,7 +4570,62 @@ fn assignDirectDefault(comptime T: type, allocator: std.mem.Allocator, d: Defaul
         },
         else => {},
     }
-    out.* = d.get(T);
+    out.* = value;
+}
+
+/// Assign a normalized direct (comptime) default to `out`. A list default is
+/// copied element by element into a fresh buffer, so the installed slice and
+/// every element in it are owned by `allocator`; a partly built buffer is
+/// released on error. Every other type is copied by `copyElement`.
+fn assignDirectDefault(comptime T: type, allocator: std.mem.Allocator, d: DefaultRepr, out: *T) DecodeIntoTError!void {
+    if (comptime isListType(T)) {
+        const E = listElement(T);
+        const src: []const E = d.get([]const E);
+        const buf = try allocator.alloc(E, src.len);
+        var built: usize = 0;
+        errdefer {
+            for (buf[0..built]) |*el| deinitValue(E, allocator, el);
+            allocator.free(buf);
+        }
+        for (src, 0..) |value, k| {
+            try copyElement(E, allocator, value, &buf[k]);
+            built = k + 1;
+        }
+        out.* = buf;
+        return;
+    }
+    try copyElement(T, allocator, d.get(T), out);
+}
+
+/// Append one wire token to the list in `out`, taking over the elements
+/// already there. `first` means the target holds no slice yet: an unseen
+/// `View` field is undefined, so the helper must not read `out.*` when `first`
+/// is true (the previous value is the static empty slice then). A failed
+/// element decode leaves the previously accumulated slice installed and frees
+/// only the fresh buffer, so a later occurrence retries as a first append.
+fn appendValue(
+    comptime T: type,
+    allocator: std.mem.Allocator,
+    out: *T,
+    first: bool,
+    data: []const u8,
+    diag: ?*Diag,
+    field: String,
+) DecodeIntoTError!void {
+    const E = listElement(T);
+    const old: []const E = if (first) &.{} else out.*;
+    const buf = try allocator.alloc(E, old.len + 1);
+    errdefer allocator.free(buf);
+    @memcpy(buf[0..old.len], old);
+    decodeInto(E, allocator, data, &buf[old.len]) catch |e| {
+        if (diag) |d| {
+            d.field = field;
+            d.token = data;
+        }
+        return e;
+    };
+    out.* = buf;
+    allocator.free(old);
 }
 
 /// Try to bind a long flag token against one level's specs. `true` when the
@@ -4524,21 +4734,38 @@ fn assignValue(
             @field(v.*, afield) = @unionInit(UU, s.alt_branch.?, undefined);
         }
         const slot: *UU = &@field(v.*, afield).?;
-        decodeInto(s.vtype, allocator, val, &@field(@field(slot.*, s.alt_branch.?), s.name)) catch |e| {
-            if (diag) |d| d.field = s.name;
-            return e;
-        };
+        const target = &@field(@field(slot.*, s.alt_branch.?), s.name);
+        if (comptime isListType(s.vtype)) {
+            try appendValue(s.vtype, allocator, target, !seen[si], val, diag, s.name);
+        } else {
+            decodeInto(s.vtype, allocator, val, target) catch |e| {
+                if (diag) |d| d.field = s.name;
+                return e;
+            };
+        }
         seen[si] = true;
         return;
     }
 
     if (s.optional) {
+        if (comptime isListType(s.vtype)) {
+            if (!seen[si]) @field(v.*, s.name) = &.{};
+            try appendValue(s.vtype, allocator, &@field(v.*, s.name).?, false, val, diag, s.name);
+            seen[si] = true;
+            return;
+        }
         var tmp: s.vtype = undefined;
         decodeInto(s.vtype, allocator, val, &tmp) catch |e| {
             if (diag) |d| d.field = s.name;
             return e;
         };
         @field(v.*, s.name) = tmp;
+        seen[si] = true;
+        return;
+    }
+
+    if (comptime isListType(s.vtype)) {
+        try appendValue(s.vtype, allocator, &@field(v.*, s.name), !seen[si], val, diag, s.name);
         seen[si] = true;
         return;
     }
@@ -4678,6 +4905,24 @@ fn specFromField(comptime f: Field) Spec {
     }
 
     const V = T.dap_value_type;
+    // A non-string list of lists has no wire semantics (`deinitValue` would
+    // also leak the inner slices), and a const element slice cannot be filled
+    // by the parser, whose every append reallocates. One level of string
+    // slices is allowed: `[]const u8` never reaches here because a `u8` child
+    // is the `String` value type.
+    if (@typeInfo(V) == .pointer) {
+        const vp = @typeInfo(V).pointer;
+        if (vp.size == .slice and vp.child != u8) {
+            if (@typeInfo(vp.child) == .pointer and !isStringSlice(vp.child)) {
+                @compileError("value type of declaration field '" ++ f.name ++
+                    "' is a nested list; dap supports only one level of slices");
+            }
+            if (vp.attrs.@"const") {
+                @compileError("value type of declaration field '" ++ f.name ++
+                    "' must be a mutable slice; declare it as '[]" ++ @typeName(vp.child) ++ "'");
+            }
+        }
+    }
     if (!isDecodable(V)) {
         @compileError("value type of declaration field '" ++ f.name ++ "' is not decodable (needs decode/encode/deinit methods)");
     }
@@ -4685,7 +4930,7 @@ fn specFromField(comptime f: Field) Spec {
     const pred = declCompletion(T, inst);
     if (pred) |p| {
         _ = p;
-        if (V == bool or isEnumerationType(V)) {
+        if (V == bool or isEnumerationType(decodedType(V))) {
             @compileError("declaration field '" ++ f.name ++
                 "': a completion predictor is not allowed on a bool or an enumeration");
         }
@@ -4705,6 +4950,14 @@ fn specFromField(comptime f: Field) Spec {
                     @compileError("Boolean flags cannot have a default value of 'true'. Use negative flag names (e.g., --no-something) defaulting to false instead.");
                 }
             }
+        }
+    }
+    // A list has no defined wire shape to split an environment value into, so
+    // the only supported list default is a declared one.
+    if (defpair) |d| {
+        if (d.env != null and isListType(V)) {
+            @compileError("declaration field '" ++ f.name ++
+                "': environment defaults are not supported for a list value");
         }
     }
 
@@ -4749,6 +5002,7 @@ fn specFromField(comptime f: Field) Spec {
         .arg_name = if (K == .argument) declArgName(T, inst) else null,
         .required = (!bool_flag and !is_opt and direct == null and env == null),
         .optional = is_opt,
+        .variadic = isListType(V),
         .default = direct,
         .default_env = env,
         .validation = vp,
@@ -4893,6 +5147,7 @@ fn normalizeRanked(comptime def: anytype, comptime base_rank: usize) NormResult 
     checks_mod.checkDuplicates(specs);
     checks_mod.checkFieldNames(specs);
     checks_mod.checkArgumentDefaults(specs);
+    checks_mod.checkVariadicArguments(specs);
     checks_mod.checkCommandNames(commands);
     checks_mod.checkCommandFieldNames(specs, commands);
     checks_mod.checkCommandArgumentMix(specs, commands);
@@ -5551,7 +5806,8 @@ test "M3: decode bool" {
     try std.testing.expect(!b);
     try decodeInto(bool, std.testing.allocator, "0", &b);
     try std.testing.expect(!b);
-    try std.testing.expectError(error.InvalidWire, decodeInto(bool, std.testing.allocator, "yes", &b));
+    try std.testing.expectError(error.InvalidWire, decodeInto(bool, std.testing.allocator, "maybe", &b));
+    try std.testing.expectError(error.InvalidWire, decodeInto(bool, std.testing.allocator, "", &b));
 }
 
 test "M3: decode integers" {
@@ -10948,4 +11204,1218 @@ test "M33: command sections keep declaration order" {
     const zeta = std.mem.indexOf(u8, text, "  zeta").?;
     const alpha = std.mem.indexOf(u8, text, "  alpha").?;
     try std.testing.expect(zeta < alpha);
+}
+
+// M34: the value model. A list is a slice whose element is not `u8`; the
+// const and non-string nested shapes are rejected in `specFromField` with
+// their own messages, so the checks below are compile-time only. A string
+// list (`[]String`) is not a rejected nesting; M45 covers it.
+test "M34: isListType recognizes non-u8 slices only" {
+    try std.testing.expect(isListType([]u64));
+    try std.testing.expect(isListType([]bool));
+    try std.testing.expect(isListType([]const u64));
+    try std.testing.expect(!isListType([]u8));
+    try std.testing.expect(!isListType([]const u8));
+    try std.testing.expect(!isListType([2]u64));
+    try std.testing.expect(!isListType(u64));
+}
+
+test "M34: listElement names the element type" {
+    try std.testing.expect(listElement([]u64) == u64);
+    try std.testing.expect(listElement([]const bool) == bool);
+    try std.testing.expect(listElement([][]const u8) == []const u8);
+}
+
+test "M34: decodedType unwraps one level of a list" {
+    try std.testing.expect(decodedType([]u64) == u64);
+    try std.testing.expect(decodedType([]const u8) == []const u8);
+    try std.testing.expect(decodedType(u64) == u64);
+}
+
+const M34OptListFlag = @TypeOf(Optional(Flag([]u64){}));
+
+const M34Def = struct {
+    n: Flag([]u64) = .{},
+    modes: M34OptListFlag = Optional(Flag([]u64){ .long = "mode" }),
+    items: Argument([]u64) = .{},
+};
+
+const M34ScalarDef = struct {
+    s: Flag([]const u8) = .{},
+};
+
+test "M34: specFromField marks a list value variadic" {
+    const specs = fieldsOf(M34Def);
+    const n = specFromField(specs[0]);
+    try std.testing.expect(n.variadic);
+    try std.testing.expect(!n.optional);
+    try std.testing.expect(n.vtype == []u64);
+
+    const modes = specFromField(specs[1]);
+    try std.testing.expect(modes.variadic);
+    try std.testing.expect(modes.optional);
+
+    const items = specFromField(specs[2]);
+    try std.testing.expect(items.variadic);
+    try std.testing.expectEqual(Kind.argument, items.kind);
+
+    const scalar = specFromField(fieldsOf(M34ScalarDef)[0]);
+    try std.testing.expect(!scalar.variadic);
+}
+
+test "M34: specValueType unwraps a variadic spec only" {
+    const specs = fieldsOf(M34Def);
+    try std.testing.expect(specValueType(specFromField(specs[0])) == u64);
+    try std.testing.expect(specValueType(specFromField(specs[1])) == u64);
+    const scalar = specFromField(fieldsOf(M34ScalarDef)[0]);
+    try std.testing.expect(specValueType(scalar) == []const u8);
+}
+
+// Zig has no compile-fail harness; flip an `if (false)` to `if (true)`, run
+// `zig test src/dap.zig` to read the message, then restore.
+test "M34: a nested list is a compile error" {
+    if (false) {
+        const Bad = struct { x: Flag([][]u64) = .{} };
+        comptime _ = specFromField(fieldsOf(Bad)[0]);
+    }
+}
+
+test "M34: a const element slice is a compile error" {
+    if (false) {
+        const Bad = struct { x: Flag([]const u64) = .{} };
+        comptime _ = specFromField(fieldsOf(Bad)[0]);
+    }
+}
+
+test "M34: a predictor on an enumeration element is a compile error" {
+    if (false) {
+        const M34Mode = Enumeration(.{
+            .fast = Enum{},
+            .slow = Enum{},
+        });
+        const Bad = struct {
+            m: Flag([]M34Mode) = .{ .completion = completion_mod.Completion.disabled() },
+        };
+        comptime _ = specFromField(fieldsOf(Bad)[0]);
+    }
+}
+// M35: flag accumulation. One `appendValue` call per occurrence; the
+// scalar branches are untouched, so a repeated non-list flag still keeps its
+// last value.
+const M35Def = .{
+    .n = Flag([]u64){ .short = "n", .long = "n" },
+    .count = Flag(u8){ .long = "count", .default = Default(u8){ .direct = 1 } },
+};
+
+const M35 = generate(App{ .name = "m35", .help = "m35" }, M35Def);
+
+fn m35Parse(arena: *std.heap.ArenaAllocator, args: []const []const u8, diag: *Diag) !M35.View {
+    return M35.parseInner(arena.allocator(), std.process.Environ.empty, args, diag);
+}
+
+test "M35: a list flag accumulates one element per occurrence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const a = try m35Parse(&arena, &.{ "--n", "1", "--n", "2", "--n", "3" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, a.n);
+
+    const b = try m35Parse(&arena, &.{ "-n", "4", "-n", "5" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 4, 5 }, b.n);
+
+    const c = try m35Parse(&arena, &.{ "--n=6", "--n=7" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 6, 7 }, c.n);
+
+    const d = try m35Parse(&arena, &.{ "-n=8", "--n", "9", "-n", "10" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 8, 9, 10 }, d.n);
+}
+
+test "M35: a repeated non-list flag keeps the last value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try m35Parse(&arena, &.{ "--n", "1", "--count", "5", "--count=9" }, &diag);
+    try std.testing.expectEqual(@as(u8, 9), v.count);
+}
+
+const M35OptDef = .{
+    .n = Optional(Flag([]u64){ .long = "n" }),
+};
+
+const M35Opt = generate(App{ .name = "m35-opt", .help = "m35-opt" }, M35OptDef);
+
+test "M35: an optional list flag is null when absent" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M35Opt.parseInner(arena.allocator(), std.process.Environ.empty, &.{}, &diag);
+    try std.testing.expect(v.n == null);
+}
+
+test "M35: an optional list flag holds every element when present" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M35Opt.parseInner(arena.allocator(), std.process.Environ.empty, &.{ "--n", "1", "--n=2" }, &diag);
+    try std.testing.expect(v.n != null);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, v.n.?);
+}
+
+const M35Alt = Alt(.{
+    .one = .{ .xs = Flag([]u64){ .long = "xs" } },
+    .two = .{ .ys = Flag([]u64){ .long = "ys" } },
+});
+
+const M35AltDef = .{
+    .mode = M35Alt,
+};
+
+const M35AltCLI = generate(App{ .name = "m35-alt", .help = "m35-alt" }, M35AltDef);
+
+test "M35: an Alt list member accumulates in its branch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M35AltCLI.parseInner(arena.allocator(), std.process.Environ.empty, &.{ "--xs", "1", "--xs", "2" }, &diag);
+    switch (v.mode.?) {
+        .one => |p| try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, p.xs),
+        .two => return error.TestUnexpectedResult,
+    }
+}
+
+test "M35: a second Alt branch is a conflict" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    try std.testing.expectError(
+        error.ConflictingAlt,
+        M35AltCLI.parseInner(arena.allocator(), std.process.Environ.empty, &.{ "--xs=1", "--ys=2" }, &diag),
+    );
+    try std.testing.expectEqualStrings("mode", diag.field.?);
+}
+
+test "M35: an Alt list branch is released by deinit" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M35AltCLI.parse(
+        std.testing.allocator,
+        t.value,
+        null,
+        &.{ "--ys", "1", "--ys", "2", "--ys", "3" },
+        &diag,
+    );
+    defer M35AltCLI.deinit(&v, std.testing.allocator);
+    switch (v.mode.?) {
+        .one => return error.TestUnexpectedResult,
+        .two => |p| try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, p.ys),
+    }
+}
+
+test "M35: a bad element reports the field and the token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m35Parse(&arena, &.{ "--n", "1", "--n=x" }, &diag));
+    try std.testing.expectEqualStrings("n", diag.field.?);
+    try std.testing.expectEqualStrings("x", diag.token.?);
+
+    var diag2: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m35Parse(&arena, &.{ "--n", "x" }, &diag2));
+    try std.testing.expectEqualStrings("n", diag2.field.?);
+    try std.testing.expectEqualStrings("x", diag2.token.?);
+}
+
+test "M35: an empty value on an integer list is InvalidWire" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m35Parse(&arena, &.{"--n="}, &diag));
+    try std.testing.expectEqualStrings("n", diag.field.?);
+}
+
+test "M35: a list flag at the end of the wire is MissingValue" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    try std.testing.expectError(error.MissingValue, m35Parse(&arena, &.{ "--n", "1", "--n" }, &diag));
+    try std.testing.expectEqualStrings("--n", diag.token.?);
+}
+
+const M35BoolDef = .{
+    .b = Flag([]bool){ .long = "b" },
+};
+
+const M35Bool = generate(App{ .name = "m35-bool", .help = "m35-bool" }, M35BoolDef);
+
+test "M35: a bool list decodes one element per occurrence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M35Bool.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--b", "true", "--b", "false", "--b=1", "--b", "0" },
+        &diag,
+    );
+    try std.testing.expectEqualSlices(bool, &.{ true, false, true, false }, v.b);
+}
+
+const M35EnumDef = .{
+    .mode = Flag([]Mode){ .long = "mode" },
+};
+
+const M35Enum = generate(App{ .name = "m35-enum", .help = "m35-enum" }, M35EnumDef);
+
+test "M35: an enumeration list decodes one branch per occurrence" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M35Enum.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--mode", "fast", "--mode=glacial" },
+        &diag,
+    );
+    try std.testing.expectEqual(@as(usize, 2), v.mode.len);
+    try std.testing.expectEqual(Mode.EnumView.fast, v.mode[0].view);
+    try std.testing.expectEqual(Mode.EnumView.slow, v.mode[1].view);
+}
+
+const M35CustomDef = .{
+    .nums = Flag([]M17Custom){ .long = "nums" },
+};
+
+const M35Custom = generate(App{ .name = "m35-custom", .help = "m35-custom" }, M35CustomDef);
+
+test "M35: a struct element list is released by View.deinit" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M35Custom.parse(
+        std.testing.allocator,
+        t.value,
+        null,
+        &.{ "--nums", "1,2", "--nums", "3" },
+        &diag,
+    );
+    defer M35Custom.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), v.nums.len);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2 }, v.nums[0].nums);
+    try std.testing.expectEqualSlices(u16, &.{3}, v.nums[1].nums);
+}
+
+// M36: variadic positional arguments. A list-shaped `Argument` is greedy: it
+// saturates its slot, `pos` never advances past it, and the compile-time check
+// keeps it last.
+const M36Def = .{
+    .items = Argument([]u64){},
+    .verbose = Flag(bool){ .short = "v", .long = "verbose" },
+};
+
+const M36 = generate(App{ .name = "m36", .help = "m36" }, M36Def);
+
+fn m36Parse(arena: *std.heap.ArenaAllocator, args: []const []const u8, diag: *Diag) !M36.View {
+    return M36.parseInner(arena.allocator(), std.process.Environ.empty, args, diag);
+}
+
+test "M36: a variadic argument captures every bare token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try m36Parse(&arena, &.{ "1", "2", "3", "4", "5", "6" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4, 5, 6 }, v.items);
+    try std.testing.expect(!v.verbose);
+}
+
+test "M36: an interleaved flag does not end the list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try m36Parse(&arena, &.{ "1", "--verbose", "2", "-v", "3" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, v.items);
+    try std.testing.expect(v.verbose);
+}
+
+test "M36: the terminator feeds the variadic argument" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try m36Parse(&arena, &.{ "1", "--", "2", "3" }, &diag);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, v.items);
+}
+
+test "M36: a required variadic argument needs one token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var diag: Diag = .{};
+    try std.testing.expectError(error.MissingRequired, m36Parse(&arena, &.{}, &diag));
+    try std.testing.expectEqualStrings("items", diag.field.?);
+
+    var diag2: Diag = .{};
+    try std.testing.expectError(error.MissingRequired, m36Parse(&arena, &.{"-v"}, &diag2));
+    try std.testing.expectEqualStrings("items", diag2.field.?);
+}
+
+const M36NegDef = .{
+    .deltas = Argument([]i64){},
+};
+
+const M36Neg = generate(App{ .name = "m36-neg", .help = "m36-neg" }, M36NegDef);
+
+test "M36: negative values need the terminator" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var diag: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M36Neg.parseInner(arena.allocator(), std.process.Environ.empty, &.{"-1"}, &diag),
+    );
+    try std.testing.expectEqualStrings("-1", diag.token.?);
+
+    var diag2: Diag = .{};
+    const v = try M36Neg.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--", "-1", "-2" },
+        &diag2,
+    );
+    try std.testing.expectEqualSlices(i64, &.{ -1, -2 }, v.deltas);
+}
+
+const M36LeadDef = .{
+    .first = Argument([]const u8){},
+    .rest = Argument([]u64){},
+};
+
+const M36Lead = generate(App{ .name = "m36-lead", .help = "m36-lead" }, M36LeadDef);
+
+test "M36: a fixed slot before the variadic one still binds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M36Lead.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "a", "1", "2" },
+        &diag,
+    );
+    try std.testing.expectEqualStrings("a", v.first);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, v.rest);
+}
+
+const M36GroupDef = .{
+    .input = Group(.{
+        .dry_run = Flag(bool){ .long = "dry-run" },
+        .files = Argument([]u64){},
+    }, "Input"),
+};
+
+const M36Group = generate(App{ .name = "m36-group", .help = "m36-group" }, M36GroupDef);
+
+test "M36: a group-wrapped variadic argument parses like any other" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const v = try M36Group.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--dry-run", "7", "8" },
+        &diag,
+    );
+    try std.testing.expect(v.dry_run);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, v.files);
+}
+
+const M36CustomDef = .{
+    .nums = Argument([]M17Custom){},
+};
+
+const M36Custom = generate(App{ .name = "m36-custom", .help = "m36-custom" }, M36CustomDef);
+
+test "M36: a struct element list is released by View.deinit" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M36Custom.parse(
+        std.testing.allocator,
+        t.value,
+        null,
+        &.{ "1,2", "3" },
+        &diag,
+    );
+    defer M36Custom.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), v.nums.len);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2 }, v.nums[0].nums);
+    try std.testing.expectEqualSlices(u16, &.{3}, v.nums[1].nums);
+}
+
+// Zig has no compile-fail harness; flip an `if (false)` to `if (true)`, run
+// `zig test src/dap.zig` to read the message, then restore.
+test "M36: a variadic argument that is not last is a compile error" {
+    if (false) {
+        const Bad = .{
+            .xs = Argument([]u64){},
+            .y = Argument(u64){},
+        };
+        comptime _ = normalize(Bad);
+    }
+}
+// M37: list defaults. A declared list default is a comptime element slice,
+// copied into owned memory when it is installed, and only when no wire token
+// filled the spec. An environment default on a list has no wire shape, so it
+// is rejected at comptime.
+test "M37: defaultValue accepts a list literal" {
+    const two = defaultValue([]u64, &.{ 1, 2 });
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, two.direct.?);
+    try std.testing.expect(two.env == null);
+
+    const none = defaultValue([]u64, &.{});
+    try std.testing.expectEqual(@as(usize, 0), none.direct.?.len);
+
+    const text = defaultValue([]const u8, "stdout");
+    try std.testing.expectEqualStrings("stdout", text.direct.?);
+}
+
+const M37Def = .{
+    .n = Flag([]u64){ .long = "n", .default = defaultValue([]u64, &.{ 1, 2 }) },
+    .empty = Flag([]u64){ .long = "empty", .default = defaultValue([]u64, &.{}) },
+    .files = Argument([]u64){ .default = defaultValue([]u64, &.{ 7, 8 }) },
+};
+
+const M37 = generate(App{ .name = "m37", .help = "m37" }, M37Def);
+
+test "M37: an absent list default is installed as owned memory" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M37.parse(std.testing.allocator, t.value, null, &.{}, &diag);
+    defer M37.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, v.n);
+    try std.testing.expectEqual(@as(usize, 0), v.empty.len);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, v.files);
+}
+
+test "M37: a wire occurrence replaces the list default" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M37.parse(std.testing.allocator, t.value, null, &.{ "--n", "5", "9" }, &diag);
+    defer M37.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqualSlices(u64, &.{5}, v.n);
+    try std.testing.expectEqualSlices(u64, &.{9}, v.files);
+}
+
+const M37CustomDef = .{
+    .nums = Argument([]M17Custom){ .default = defaultValue([]M17Custom, &.{.{
+        .nums = &.{ 1, 2 },
+    }}) },
+};
+
+const M37Custom = generate(App{ .name = "m37-custom", .help = "m37-custom" }, M37CustomDef);
+
+test "M37: a struct element list default is copied through encode/decode" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M37Custom.parse(std.testing.allocator, t.value, null, &.{}, &diag);
+    defer M37Custom.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), v.nums.len);
+    try std.testing.expectEqualSlices(u16, &.{ 1, 2 }, v.nums[0].nums);
+}
+
+test "M37: renderDefault joins list elements with a comma" {
+    const specs = fieldsOf(@TypeOf(M37Def));
+    const n = try M37.renderDefault(std.testing.allocator, specFromField(specs[0]));
+    defer if (n) |s| std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("1, 2", n.?);
+
+    const empty = try M37.renderDefault(std.testing.allocator, specFromField(specs[1]));
+    defer if (empty) |s| std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("\"\"", empty.?);
+
+    const files = try M37.renderDefault(std.testing.allocator, specFromField(specs[2]));
+    defer if (files) |s| std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("7, 8", files.?);
+}
+
+const M37StringDef = .{
+    .user = Flag([]const u8){ .long = "user", .default = defaultValue([]const u8, "") },
+};
+
+const M37String = generate(App{ .name = "m37-string", .help = "m37-string" }, M37StringDef);
+
+test "M37: an empty scalar default still renders as a quoted empty string" {
+    const rendered = try M37String.renderDefault(
+        std.testing.allocator,
+        specFromField(fieldsOf(@TypeOf(M37StringDef))[0]),
+    );
+    defer if (rendered) |s| std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings("\"\"", rendered.?);
+}
+
+// Zig has no compile-fail harness; flip an `if (false)` to `if (true)`, run
+// `zig test src/dap.zig` to read the message, then restore.
+test "M37: an environment default on a list is a compile error" {
+    if (false) {
+        const Bad = struct {
+            xs: Flag([]u64) = .{ .default = Default([]u64){ .env = "DAP_M37_LIST" } },
+        };
+        comptime _ = specFromField(fieldsOf(Bad)[0]);
+    }
+}
+// M38: boolean spellings. `decodeBool` is the single decoder behind a bare
+// bool flag (which defaults to `true`), `--flag=VALUE`, `-f=VALUE` and a
+// positional `Argument(bool)`, so only the decoder widens.
+const M38Def = .{
+    .enabled = Flag(bool){
+        .short = "s",
+        .long = "switch",
+        .default = Default(bool){ .direct = false },
+    },
+    .target = Argument([]const u8){},
+};
+
+const M38 = generate(App{ .name = "m38", .help = "m38" }, M38Def);
+
+fn m38Parse(arena: *std.heap.ArenaAllocator, args: []const []const u8, diag: *Diag) !M38.View {
+    return M38.parseInner(arena.allocator(), std.process.Environ.empty, args, diag);
+}
+
+test "M38: decodeBool accepts every spelling in any case" {
+    const truths = [_][]const u8{ "true", "1", "yes", "on", "TRUE", "True", "YeS", "ON" };
+    const falses = [_][]const u8{ "false", "0", "no", "off", "FALSE", "Off", "nO", "OFF" };
+    var b: bool = undefined;
+    for (truths) |spelling| {
+        try decodeInto(bool, std.testing.allocator, spelling, &b);
+        try std.testing.expect(b);
+    }
+    for (falses) |spelling| {
+        try decodeInto(bool, std.testing.allocator, spelling, &b);
+        try std.testing.expect(!b);
+    }
+}
+
+test "M38: every bool entry point shares the widened decoder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const bare = try m38Parse(&arena, &.{ "--switch", "t" }, &diag);
+    try std.testing.expect(bare.enabled);
+
+    const long_yes = try m38Parse(&arena, &.{ "--switch=yes", "t" }, &diag);
+    try std.testing.expect(long_yes.enabled);
+
+    const long_off = try m38Parse(&arena, &.{ "--switch=Off", "t" }, &diag);
+    try std.testing.expect(!long_off.enabled);
+
+    const short_truth = try m38Parse(&arena, &.{ "-s=TRUE", "t" }, &diag);
+    try std.testing.expect(short_truth.enabled);
+
+    const short_no = try m38Parse(&arena, &.{ "-s=No", "t" }, &diag);
+    try std.testing.expect(!short_no.enabled);
+}
+
+test "M38: a bool flag never consumes the next token" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const long = try m38Parse(&arena, &.{ "--switch", "true" }, &diag);
+    try std.testing.expect(long.enabled);
+    try std.testing.expectEqualStrings("true", long.target);
+
+    const short = try m38Parse(&arena, &.{ "-s", "off" }, &diag);
+    try std.testing.expect(short.enabled);
+    try std.testing.expectEqualStrings("off", short.target);
+}
+
+test "M38: an invalid spelling stays InvalidWire with the field" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var empty_diag: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m38Parse(&arena, &.{ "--switch=", "t" }, &empty_diag));
+    try std.testing.expectEqualStrings("enabled", empty_diag.field.?);
+
+    var maybe_diag: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m38Parse(&arena, &.{ "--switch=maybe", "t" }, &maybe_diag));
+    try std.testing.expectEqualStrings("enabled", maybe_diag.field.?);
+
+    var y_diag: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m38Parse(&arena, &.{ "-s=y", "t" }, &y_diag));
+
+    var two_diag: Diag = .{};
+    try std.testing.expectError(error.InvalidWire, m38Parse(&arena, &.{ "--switch=2", "t" }, &two_diag));
+}
+
+const M38ArgDef = .{
+    .flag = Argument(bool){},
+};
+
+const M38Arg = generate(App{ .name = "m38-arg", .help = "m38-arg" }, M38ArgDef);
+
+test "M38: a positional bool argument uses the same spellings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+
+    const on = try M38Arg.parseInner(arena.allocator(), std.process.Environ.empty, &.{"yes"}, &diag);
+    try std.testing.expect(on.flag);
+
+    const off = try M38Arg.parseInner(arena.allocator(), std.process.Environ.empty, &.{"Off"}, &diag);
+    try std.testing.expect(!off.flag);
+
+    var maybe_diag: Diag = .{};
+    try std.testing.expectError(
+        error.InvalidWire,
+        M38Arg.parseInner(arena.allocator(), std.process.Environ.empty, &.{"maybe"}, &maybe_diag),
+    );
+    try std.testing.expectEqualStrings("flag", maybe_diag.field.?);
+
+    var empty_diag: Diag = .{};
+    try std.testing.expectError(
+        error.InvalidWire,
+        M38Arg.parseInner(arena.allocator(), std.process.Environ.empty, &.{""}, &empty_diag),
+    );
+}
+// M39: the help surface. A list value advertises repetition with a trailing
+// `...`, a list default moves into the `Default value:` clause instead of
+// replacing the key's placeholder, and a list of an enumeration renders its
+// element branches like the scalar form. A declaration without a list keeps
+// the previous bytes.
+const M39Mode = Enumeration(.{
+    .fast = Enum{ .help = .{ .text = "Fast mode." } },
+    .slow = Enum{ .help = .{ .text = "Slow mode." } },
+});
+
+const M39Alt = Alt(.{
+    .one = .{ .xs = Flag([]u64){ .long = "xs" } },
+    .two = .{ .ys = Flag([]u64){ .long = "ys" } },
+});
+
+const M39Keys = generate(
+    App{ .name = "m39", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .n = Flag([]u64){ .long = "n", .help = "Numbers." },
+        .count = Flag([]u64){ .short = "C", .shortonly = true, .help = "How many." },
+        .sw = Flag(bool){ .long = "switch", .help = "A switch." },
+        .mode = M39Alt,
+        .files = Argument([]u64){ .name = "FILES", .help = "Input files." },
+    },
+);
+
+const M39DefaultArg = generate(
+    App{ .name = "m39-arg", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .files = Argument([]u64){ .name = "FILES", .default = defaultValue([]u64, &.{ 1, 2 }) },
+    },
+);
+
+const M39DefaultFlag = generate(
+    App{ .name = "m39-def", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .n = Flag([]u64){ .long = "n", .help = "Numbers.", .default = defaultValue([]u64, &.{ 1, 2 }) },
+        .empty = Flag([]u64){ .long = "empty", .help = "Empty.", .default = defaultValue([]u64, &.{}) },
+    },
+);
+
+const M39Enum = generate(
+    App{ .name = "m39-enum", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .mode = Flag([]M39Mode){ .long = "mode", .help = "Modes." },
+        .other = Flag(M39Mode){ .long = "other", .help = "One mode." },
+    },
+);
+
+const M39PlainMode = Enumeration(.{
+    .json = Enum{},
+    .yaml = Enum{},
+});
+
+const M39Inline = generate(
+    App{ .name = "m39-inline", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .fmt = Flag([]M39PlainMode){ .long = "fmt", .help = "Formats." },
+    },
+);
+
+const M39ListFree = generate(
+    App{ .name = "m39-plain", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .verbose = Flag(bool){ .short = "v", .help = "Verbose." },
+        .count = Flag(u8){ .long = "count", .help = "How many." },
+        .mode = Flag(M39PlainMode){ .long = "mode", .help = "One mode." },
+        .files = Argument([]const u8){ .name = "FILES", .help = "Input files." },
+    },
+);
+
+test "M39: a variadic flag and argument advertise repetition" {
+    const expected =
+        \\Usage: m39 --n=N... -C=COUNT... [--switch] (--xs=XS... | --ys=YS...) <FILES>... [flags]
+        \\
+        \\Arguments:
+        \\  <FILES>...    Input files.
+        \\
+        \\Flags:
+        \\  -h, --help      Show context-sensitive help.
+        \\  -C=COUNT...     How many.
+        \\      --n=N...    Numbers.
+        \\      --switch    A switch.
+        \\
+        \\one
+        \\  --xs=XS...
+        \\
+        \\two
+        \\  --ys=YS...
+        \\
+    ;
+    const text = try M39Keys.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M39: a bool flag never advertises a value" {
+    const text = try M39Keys.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.indexOf(u8, text, "--switch=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[-switch]") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "[--switch]") != null);
+}
+
+test "M39: a variadic argument keeps its brackets and gains the suffix" {
+    const expected =
+        \\Usage: m39-arg [<FILES>]... [flags]
+        \\
+        \\Arguments:
+        \\  [<FILES>]...    Default value: 1, 2.
+        \\
+        \\Flags:
+        \\  -h, --help    Show context-sensitive help.
+        \\
+    ;
+    const text = try M39DefaultArg.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M39: a defaulted variadic flag keeps its placeholder and a clause" {
+    const expected =
+        \\Usage: m39-def [flags]
+        \\
+        \\Flags:
+        \\  -h, --help              Show context-sensitive help.
+        \\      --empty=EMPTY...    Empty. Default value: "".
+        \\      --n=N...            Numbers. Default value: 1, 2.
+        \\
+    ;
+    const text = try M39DefaultFlag.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M39: a list of an enumeration renders its element values" {
+    const expected =
+        \\Usage: m39-enum --mode=MODE... --other=OTHER [flags]
+        \\
+        \\Flags:
+        \\  -h, --help            Show context-sensitive help.
+        \\      --mode=MODE...    Modes.
+        \\                          Possible values:
+        \\                            fast  - Fast mode.
+        \\                            slow  - Slow mode.
+        \\      --other=OTHER     One mode.
+        \\                          Possible values:
+        \\                            fast  - Fast mode.
+        \\                            slow  - Slow mode.
+        \\
+    ;
+    const text = try M39Enum.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M39: a list of an enumeration renders inline values like the scalar form" {
+    const expected =
+        \\Usage: m39-inline --fmt=FMT... [flags]
+        \\
+        \\Flags:
+        \\  -h, --help          Show context-sensitive help.
+        \\      --fmt=FMT...    Formats. Possible values: json, yaml.
+        \\
+    ;
+    const text = try M39Inline.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+test "M39: a declaration without a list renders the previous bytes" {
+    // Scalar flags and a `dap.String` argument keep the pre-list layout: the
+    // default placeholder carries no `...` and no clause appears.
+    const expected =
+        \\Usage: m39-plain [--verbose] --count=COUNT --mode=MODE <FILES> [flags]
+        \\
+        \\Arguments:
+        \\  <FILES>    Input files.
+        \\
+        \\Flags:
+        \\  -h, --help           Show context-sensitive help.
+        \\      --count=COUNT    How many.
+        \\      --mode=MODE      One mode. Possible values: json, yaml.
+        \\  -v, --verbose        Verbose.
+        \\
+    ;
+    const text = try M39ListFree.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+}
+
+// M45: string lists. `[]String` (`dap.StringList`) and `[][]u8` are the one
+// supported nesting: the outer slice is a normal list, so variadicness,
+// greedy arguments and requiredness come from `isListType`. Every other
+// nesting stays a compile error.
+const M45Def = .{
+    .include = Flag([]String){ .long = "include", .help = "Include paths." },
+    .tag = Flag([]String){ .long = "tag", .short = "t" },
+    .files = Argument([]String){ .name = "FILES" },
+};
+
+const M45CLI = generate(App{ .name = "m45", .help = "m45" }, M45Def);
+
+const M45ArgsDef = .{
+    .files = Argument([]String){ .name = "FILES" },
+};
+
+const M45ArgsCLI = generate(App{ .name = "m45-args", .help = "m45-args" }, M45ArgsDef);
+
+const M45OptDef = .{
+    .inc = Optional(Flag([]String){ .long = "inc" }),
+};
+
+const M45OptCLI = generate(App{ .name = "m45-opt", .help = "m45-opt" }, M45OptDef);
+
+const M45DefaultDef = .{
+    .include = Flag([]String){ .long = "include", .default = defaultValue(StringList, &.{ "x", "y" }) },
+    .files = Argument([]String){ .name = "FILES", .default = defaultValue(StringList, &.{ "a", "" }) },
+};
+
+const M45DefaultCLI = generate(App{ .name = "m45-def", .help = "m45-def" }, M45DefaultDef);
+
+fn expectStringList(expected: []const []const u8, actual: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "M45: the string list alias and predicates" {
+    try std.testing.expect(StringList == [][]const u8);
+    try std.testing.expect(isStringSlice([]const u8));
+    try std.testing.expect(isStringSlice([]u8));
+    try std.testing.expect(!isStringSlice([]u64));
+    try std.testing.expect(!isStringSlice([2]u8));
+
+    try std.testing.expect(isDecodable([][]const u8));
+    try std.testing.expect(isDecodable([][]u8));
+    try std.testing.expect(!isDecodable([][]u64));
+    try std.testing.expect(!isDecodable([][2]u8));
+    try std.testing.expect(!isDecodable([]const []const u8));
+
+    try std.testing.expect(isListType(StringList));
+    try std.testing.expect(listElement(StringList) == String);
+    try std.testing.expect(decodedType(StringList) == String);
+}
+
+test "M45: specFromField marks a string list variadic" {
+    const specs = fieldsOf(@TypeOf(M45Def));
+    const include = specFromField(specs[0]);
+    try std.testing.expect(include.variadic);
+    try std.testing.expect(include.vtype == [][]const u8);
+    try std.testing.expect(specValueType(include) == []const u8);
+    try std.testing.expect(include.kind == .flag);
+
+    const files = specFromField(specs[2]);
+    try std.testing.expect(files.variadic);
+    try std.testing.expect(files.kind == .argument);
+}
+
+test "M45: a disabled predictor is legal on a string list" {
+    const M45PredDef = struct {
+        inc: Flag(StringList) = .{ .completion = completion_mod.Completion.disabled() },
+        walk: Flag([][]u8) = .{ .completion = completion_mod.Completion.disabled() },
+    };
+    const specs = fieldsOf(M45PredDef);
+    const inc = specFromField(specs[0]);
+    try std.testing.expect(inc.variadic);
+    try std.testing.expect(inc.completion != null);
+    const walk = specFromField(specs[1]);
+    try std.testing.expect(walk.variadic);
+    try std.testing.expect(walk.completion != null);
+}
+
+test "M45: a parsed string list frees its elements" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try M45CLI.parse(
+        std.testing.allocator,
+        t.value,
+        null,
+        &.{ "--include", "a", "--include=b", "--tag", "c", "f1" },
+        &diag,
+    );
+    defer M45CLI.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqual(2, v.include.len);
+    try std.testing.expectEqualStrings("a", v.include[0]);
+    try std.testing.expectEqualStrings("b", v.include[1]);
+    try std.testing.expectEqual(1, v.tag.len);
+    try std.testing.expectEqualStrings("c", v.tag[0]);
+    try std.testing.expectEqual(1, v.files.len);
+    try std.testing.expectEqualStrings("f1", v.files[0]);
+}
+
+test "M45: a mutable string element list frees its elements" {
+    const def = .{
+        .str = Flag([][]u8){ .long = "str" },
+    };
+    const CLI = generate(App{ .name = "m45-mut", .help = "m45-mut" }, def);
+
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var v = try CLI.parse(std.testing.allocator, t.value, null, &.{ "--str", "a", "--str=b" }, &diag);
+    defer CLI.deinit(&v, std.testing.allocator);
+
+    try std.testing.expectEqual(2, v.str.len);
+    try std.testing.expectEqualStrings("a", v.str[0]);
+    try std.testing.expectEqualStrings("b", v.str[1]);
+}
+
+test "M45: a repeated string flag accumulates tokens" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var diag: Diag = .{};
+    const repeated = try M45CLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--include", "a", "--include=b", "--tag", "c", "f1" },
+        &diag,
+    );
+    try expectStringList(&.{ "a", "b" }, repeated.include);
+    try expectStringList(&.{"c"}, repeated.tag);
+    try expectStringList(&.{"f1"}, repeated.files);
+
+    var comma_diag: Diag = .{};
+    const comma = try M45CLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--include=a,b", "--tag", "c", "f1" },
+        &comma_diag,
+    );
+    try expectStringList(&.{"a,b"}, comma.include);
+
+    var empty_diag: Diag = .{};
+    const empty = try M45CLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--include=", "--tag", "c", "f1" },
+        &empty_diag,
+    );
+    try expectStringList(&.{ "" }, empty.include);
+}
+
+test "M45: a string list argument is greedy" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var diag: Diag = .{};
+    const bare = try M45ArgsCLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "a", "b", "c" },
+        &diag,
+    );
+    try expectStringList(&.{ "a", "b", "c" }, bare.files);
+
+    var dash_diag: Diag = .{};
+    const after_terminator = try M45ArgsCLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--", "-x", "y" },
+        &dash_diag,
+    );
+    try expectStringList(&.{ "-x", "y" }, after_terminator.files);
+
+    var flag_diag: Diag = .{};
+    try std.testing.expectError(
+        error.UnknownFlag,
+        M45ArgsCLI.parseInner(arena.allocator(), std.process.Environ.empty, &.{"-1"}, &flag_diag),
+    );
+    try std.testing.expectEqualStrings("-1", flag_diag.token.?);
+
+    var negative_diag: Diag = .{};
+    const negative = try M45ArgsCLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--", "-1" },
+        &negative_diag,
+    );
+    try expectStringList(&.{"-1"}, negative.files);
+}
+
+test "M45: an optional string list distinguishes absence from a list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var diag: Diag = .{};
+    const absent = try M45OptCLI.parseInner(arena.allocator(), std.process.Environ.empty, &.{}, &diag);
+    try std.testing.expect(absent.inc == null);
+
+    var one_diag: Diag = .{};
+    const one = try M45OptCLI.parseInner(
+        arena.allocator(),
+        std.process.Environ.empty,
+        &.{ "--inc", "a" },
+        &one_diag,
+    );
+    try expectStringList(&.{"a"}, one.inc.?);
+
+    var trailing_diag: Diag = .{};
+    try std.testing.expectError(
+        error.MissingValue,
+        M45OptCLI.parseInner(arena.allocator(), std.process.Environ.empty, &.{"--inc"}, &trailing_diag),
+    );
+}
+
+test "M45: string list defaults are installed and replaced" {
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: Diag = .{};
+    var absent = try M45DefaultCLI.parse(std.testing.allocator, t.value, null, &.{}, &diag);
+    defer M45DefaultCLI.deinit(&absent, std.testing.allocator);
+    try expectStringList(&.{ "x", "y" }, absent.include);
+    try expectStringList(&.{ "a", "" }, absent.files);
+
+    var replaced_diag: Diag = .{};
+    var replaced = try M45DefaultCLI.parse(
+        std.testing.allocator,
+        t.value,
+        null,
+        &.{ "--include", "z" },
+        &replaced_diag,
+    );
+    defer M45DefaultCLI.deinit(&replaced, std.testing.allocator);
+    try expectStringList(&.{"z"}, replaced.include);
+    try expectStringList(&.{ "a", "" }, replaced.files);
+}
+
+// The help page of a string-list declaration: a non-empty default, an empty
+// default and a required variadic argument beside the injected help flag.
+const M45Help = generate(
+    App{ .name = "m45", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+    .{
+        .include = Flag([]String){ .long = "include", .help = "Include paths.", .default = defaultValue(StringList, &.{ "x", "y" }) },
+        .empty = Flag([]String){ .long = "empty", .help = "Empty.", .default = defaultValue(StringList, &.{}) },
+        .files = Argument([]String){ .name = "FILES", .help = "Input files." },
+    },
+);
+
+test "M45: string list defaults render verbatim" {
+    const h = try M45Help.helpTextDeclared(std.testing.allocator);
+    defer std.testing.allocator.free(h);
+
+    const expected =
+        \\Usage: m45 <FILES>... [flags]
+        \\
+        \\Arguments:
+        \\  <FILES>...    Input files.
+        \\
+        \\Flags:
+        \\  -h, --help                  Show context-sensitive help.
+        \\      --empty=EMPTY...        Empty. Default value: "".
+        \\      --include=INCLUDE...    Include paths. Default value: x, y.
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, h);
+}
+
+test "M45: an empty list and one empty element render alike" {
+    // Elements print verbatim, without quotes or escapes, so `&.{}` and
+    // `&.{ "" }` both collapse into the `""` spelling of the render tail.
+    const Empty = generate(
+        App{ .name = "m45", .help = "", .help_renderer = .{ .highlight = .{ .flat = {} } } },
+        .{
+            .empty = Flag([]String){ .long = "empty", .default = defaultValue(StringList, &.{}) },
+            .one = Flag([]String){ .long = "one", .default = defaultValue(StringList, &.{""}) },
+        },
+    );
+    var data = try Empty.helpData(std.testing.allocator);
+    defer data.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("\"\"", data.flag_groups[0].flags[1].default.?);
+    try std.testing.expectEqualStrings("\"\"", data.flag_groups[0].flags[2].default.?);
+}
+
+// Zig has no compile-fail harness; flip an `if (false)` to `if (true)`, run
+// `zig test src/dap.zig` to read the message, then restore.
+test "M45: a non-string nested list is still a compile error" {
+    if (false) {
+        const BadArray = struct { x: Flag([][2]u8) = .{} };
+        comptime _ = specFromField(fieldsOf(BadArray)[0]);
+    }
+    if (false) {
+        const BadConst = struct { x: Flag([]const []const u8) = .{} };
+        comptime _ = specFromField(fieldsOf(BadConst)[0]);
+    }
+    if (false) {
+        const BadU64 = struct { x: Flag([][]u64) = .{} };
+        comptime _ = specFromField(fieldsOf(BadU64)[0]);
+    }
 }

@@ -600,11 +600,28 @@ fn valueFlagSpellings(comptime level: Level) []const String {
     }
 }
 
+/// The type a spec's value decodes into: the element type of a variadic spec,
+/// `vtype` otherwise. The enumeration tables expect the value type itself, so
+/// every caller that reasons about a single element goes through here.
+fn specValueType(comptime s: Spec) type {
+    return if (s.variadic) @typeInfo(s.vtype).pointer.child else s.vtype;
+}
+
+/// Index of a level's variadic positional slot, or `null` when the level has
+/// none. Only the last argument may be variadic, so the scripts can clamp
+/// `pos` to that one index.
+fn variadicSlot(comptime level: Level) ?usize {
+    const n = level.arguments.len;
+    if (n == 0) return null;
+    if (!level.arguments[n - 1].variadic) return null;
+    return n - 1;
+}
+
 /// One value-taking flag spelling and its value type, for the shell emitters'
-/// value-position arms. `predictor` is the declared completion source, so an
-/// arm can render native filesystem completion or leave the fallback alone;
-/// `binding` is its aligned index into `Model.bindings`, or `null` when no
-/// hidden route call is needed.
+/// value-position arms. `vtype` is the element type of a variadic flag, and
+/// `predictor` is the declared completion source, so an arm can render native
+/// filesystem completion or leave the fallback alone; `binding` is its aligned
+/// index into `Model.bindings`, or `null` when no hidden route call is needed.
 const CompletionValueArm = struct {
     spelling: String,
     vtype: type,
@@ -644,7 +661,7 @@ fn completionValueArms(comptime level: Level) []const CompletionValueArm {
                 if (!seen) {
                     arms = arms ++ &[_]CompletionValueArm{.{
                         .spelling = spelling,
-                        .vtype = s.vtype,
+                        .vtype = specValueType(s),
                         .predictor = s.completion,
                         .binding = binding,
                     }};
@@ -862,13 +879,15 @@ fn completionCommandEntries(comptime level: Level) []const CompletionEntry {
 
 /// Argument-value entries of positional slot `slot`: enumeration wire names,
 /// deduplicated, always in the normal family, each carrying the help declared
-/// on its own `dap.Enum` branch.
+/// on its own `dap.Enum` branch. A variadic slot contributes its element
+/// enumeration.
 fn completionArgumentEntries(comptime level: Level, comptime slot: usize) []const CompletionEntry {
     comptime {
         if (slot >= level.arguments.len) return &.{};
         const spec = level.arguments[slot];
+        const element = specValueType(spec);
         var names: []const String = &.{};
-        for (enumWireNames(spec.vtype)) |name| {
+        for (enumWireNames(element)) |name| {
             var seen = false;
             for (names) |prev| {
                 if (std.mem.eql(u8, prev, name)) {
@@ -883,8 +902,8 @@ fn completionArgumentEntries(comptime level: Level, comptime slot: usize) []cons
             entries = entries ++ &[_]CompletionEntry{.{
                 .spelling = name,
                 .alias = null,
-                .help = enumWireHelp(spec.vtype, name),
-                .help_i18n = enumWireHelpKey(spec.vtype, name),
+                .help = enumWireHelp(element, name),
+                .help_i18n = enumWireHelpKey(element, name),
                 .kind = .argument,
                 .family = .normal,
             }};
@@ -2285,6 +2304,9 @@ fn emitBash(
         const commands = comptime completionEntriesOfKind(entries, .command);
         try out.print(allocator, "    {})\n", .{level.rank});
         try appendLevelMarker(&out, allocator, level);
+        if (comptime variadicSlot(level)) |last| {
+            try out.print(allocator, "        if (( pos > {} )); then pos={}; fi\n", .{ last, last });
+        }
         if (comptime levelHasPredictor(level)) {
             try out.appendSlice(allocator,
                 \\        local vprefix= vpart=$cur
@@ -2664,6 +2686,9 @@ fn emitZsh(
     inline for (levels) |level| {
         try out.print(allocator, "    {})\n", .{level.rank});
         try appendLevelMarker(&out, allocator, level);
+        if (comptime variadicSlot(level)) |last| {
+            try out.print(allocator, "        if (( pos > {} )) pos={}\n", .{ last, last });
+        }
         if (comptime levelHasPredictor(level)) {
             try out.appendSlice(allocator,
                 \\        local vprefix= vpart=$PREFIX
@@ -3405,6 +3430,9 @@ fn emitFish(
         try out.appendSlice(allocator, "    ");
         try appendLevelMarker(&out, allocator, level);
         try out.print(allocator, "    case {}\n", .{level.rank});
+        if (comptime variadicSlot(level)) |last| {
+            try out.print(allocator, "        if test $pos -gt {}; set pos {}; end\n", .{ last, last });
+        }
 
         const arms = comptime completionValueArms(level);
         if (arms.len != 0) {
@@ -8046,4 +8074,182 @@ test "M31: a shortonly flag reaches every shell as `-C`" {
     try std.testing.expect(std.mem.indexOf(u8, fish, "        set spell '--alpha' '-C' '-q' '--help'\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fish, "        set help 'Alpha.' 'How many.' '' 'Show context-sensitive help.'\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, fish, "--count") == null);
+}
+
+// M40: variadic values in completion. A `[]T` flag contributes the values of
+// `T`, and a variadic positional slot clamps `pos` so its rows keep firing
+// after the slot's first element.
+const M40Kind = Enumeration(.{
+    .alpha = Enum{ .help = .{ .text = "Alpha value." } },
+    .beta = Enum{ .help = .{ .text = "Beta value." } },
+});
+
+const M40Def = .{
+    .mode = Flag([]M40Kind){ .long = "mode", .help = "Modes." },
+    .flags = Flag([]bool){ .long = "flags", .help = "Flags." },
+    .pick = Command(.{ .help = "Pick." }, .{
+        .kind = Argument(M40Kind){ .help = "Kind." },
+        .rest = Argument([]M40Kind){ .help = "Rest." },
+    }),
+};
+
+const M40 = generate(App{ .name = "m40", .help = "M40 root." }, M40Def);
+
+test "M40: the variadic slot is the last argument" {
+    comptime {
+        const levels = model(M40).levels;
+        m19Expect(variadicSlot(levels[0]) == null, "root has no arguments");
+        m19Expect(variadicSlot(levels[1]).? == 1, "pick's variadic slot index");
+
+        const fixed = [_]Spec{.{
+            .name = "x",
+            .kind = .argument,
+            .vtype = M40Kind,
+            .long = null,
+            .short = null,
+            .required = true,
+            .default = null,
+            .default_env = null,
+            .validation = null,
+            .help = "",
+            .i18n = null,
+            .group = null,
+        }};
+        m19Expect(variadicSlot(m20Level(&.{}, &fixed, &.{})) == null, "fixed slots have no clamp");
+        m19Expect(variadicSlot(m20Level(&.{}, &.{}, &.{})) == null, "arguments are required for a slot");
+    }
+}
+
+test "M40: a variadic argument offers its element values" {
+    comptime {
+        const pick = model(M40).levels[1];
+        const values = completionArgumentEntries(pick, 1);
+        m19Expect(values.len == 2, "element value count");
+        m19Expect(std.mem.eql(u8, values[0].spelling, "alpha"), "element value order");
+        m19Expect(std.mem.eql(u8, values[1].spelling, "beta"), "element value second");
+        m19Expect(std.mem.eql(u8, values[0].help, "Alpha value."), "element help");
+        m19Expect(std.mem.eql(u8, values[1].help, "Beta value."), "element help second");
+        m19Expect(values[0].kind == .argument, "argument kind");
+        m19Expect(values[0].family == .normal, "argument family");
+    }
+}
+
+test "M40: value arms carry the element type" {
+    comptime {
+        const root = model(M40).levels[0];
+        var saw_mode = false;
+        var saw_flags = false;
+        for (completionValueArms(root)) |arm| {
+            if (std.mem.eql(u8, arm.spelling, "--mode")) {
+                saw_mode = true;
+                m19Expect(arm.vtype == M40Kind, "list flag decodes its element");
+                m19Expect(enumWireNames(arm.vtype).len == 2, "element wire names");
+                m19Expect(std.mem.eql(u8, enumWireHelp(arm.vtype, "alpha"), "Alpha value."), "element help");
+            }
+            if (std.mem.eql(u8, arm.spelling, "--flags")) {
+                saw_flags = true;
+                // `[]bool` still takes a value, and its element has no values.
+                m19Expect(arm.vtype == bool, "bool element");
+                m19Expect(enumWireNames(arm.vtype).len == 0, "no bool values");
+                m19Expect(arm.predictor == null, "no predictor");
+            }
+        }
+        m19Expect(saw_mode, "mode arm present");
+        m19Expect(saw_flags, "flags arm present");
+    }
+}
+
+test "M40: bash clamps a variadic slot and keeps its rows" {
+    const allocator = std.testing.allocator;
+    const script = try M40.completion(allocator, "m40", .bash, &M40.default_locale).text();
+    defer allocator.free(script);
+
+    const root = m19LevelBlock(script, 0);
+    try std.testing.expect(std.mem.indexOf(u8, root, "pos >") == null);
+
+    const pick = m19LevelBlock(script, 1);
+    try std.testing.expect(std.mem.indexOf(u8, pick, "        if (( pos > 1 )); then pos=1; fi\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pick,
+        \\            1) _dap_m40_filter "$cur" 'alpha' 'beta' ;;
+        \\
+    ) != null);
+
+    const mode_value = std.mem.indexOf(u8, script, "'--mode')") orelse return error.TestUnexpectedResult;
+    const arm = script[mode_value..];
+    try std.testing.expect(std.mem.indexOf(u8, arm, "_dap_m40_filter \"$cur\" 'alpha' 'beta'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, arm, "eq) _dap_m40_filter \"$cur\" '=alpha' '=beta'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, arm, "'--flags')") != null);
+}
+
+test "M40: zsh clamps a variadic slot and keeps its rows" {
+    const allocator = std.testing.allocator;
+    const script = try M40.completion(allocator, "m40", .zsh, &M40.default_locale).text();
+    defer allocator.free(script);
+
+    const root = m19LevelBlock(script, 0);
+    try std.testing.expect(std.mem.indexOf(u8, root, "pos >") == null);
+
+    const pick = m19LevelBlock(script, 1);
+    try std.testing.expect(std.mem.indexOf(u8, pick, "        if (( pos > 1 )) pos=1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pick, "        _m40_rows 1 $pos") != null);
+
+    const rows = std.mem.indexOf(u8, script, "_m40_rows() {\n") orelse return error.TestUnexpectedResult;
+    const table = script[rows..];
+    try std.testing.expect(std.mem.indexOf(u8, table, "            1) phase=1 ;;\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "'alpha' 'beta'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "'Alpha value.' 'Beta value.'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "cands=('=alpha' '=beta')") != null);
+}
+
+test "M40: fish clamps a variadic slot and keeps its rows" {
+    const allocator = std.testing.allocator;
+    const script = try M40.completion(allocator, "m40", .fish, &M40.default_locale).text();
+    defer allocator.free(script);
+
+    const root = m19LevelBlock(script, 0);
+    try std.testing.expect(std.mem.indexOf(u8, root, "pos -gt") == null);
+
+    const pick = m19LevelBlock(script, 1);
+    try std.testing.expect(std.mem.indexOf(u8, pick, "        if test $pos -gt 1; set pos 1; end\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pick, "        __dap_m40_rows 1 $pos \"$cur\"") != null);
+
+    const rows = std.mem.indexOf(u8, script, "function __dap_m40_rows\n") orelse return error.TestUnexpectedResult;
+    const table = script[rows..];
+    try std.testing.expect(std.mem.indexOf(u8, table, "            case 1\n                set phase 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "'alpha' 'beta'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "'Alpha value.' 'Beta value.'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, table, "printf '%s\\t%s\\n' '--mode=alpha' '-- Alpha value.'") != null);
+}
+
+test "M40: a bool element list keeps the shell fallback" {
+    const allocator = std.testing.allocator;
+
+    const bash = try M40.completion(allocator, "m40", .bash, &M40.default_locale).text();
+    defer allocator.free(bash);
+    try std.testing.expect(std.mem.indexOf(u8, m19LevelBlock(bash, 0),
+        \\        '--flags')
+        \\            return
+        \\            ;;
+        \\
+    ) != null);
+
+    const zsh = try M40.completion(allocator, "m40", .zsh, &M40.default_locale).text();
+    defer allocator.free(zsh);
+    try std.testing.expect(std.mem.indexOf(u8, m19LevelBlock(zsh, 0),
+        \\        '--flags')
+        \\            _files
+        \\            return 0
+        \\            ;;
+        \\
+    ) != null);
+
+    const fish = try M40.completion(allocator, "m40", .fish, &M40.default_locale).text();
+    defer allocator.free(fish);
+    try std.testing.expect(std.mem.indexOf(u8, m19LevelBlock(fish, 0),
+        \\            case '--flags'
+        \\                __fish_complete_path
+        \\                return
+        \\            end
+        \\
+    ) != null);
 }

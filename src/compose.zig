@@ -456,7 +456,7 @@ test "Compose.shift leaves an empty declaration empty and usable" {
 
 test "Compose.shift end to end: generate, parse, help" {
     const shifted = Compose.shift(.{
-        .port = Flag(u16){ .short = "p" },
+        .port = Flag(u16){ .short = "p", .default = dap.Default(u16){ .direct = 0 } },
         .network = Group(.{ .host = Flag(String){} }, "network"),
         .speed = Alt(.{ .fast = .{ .n = Flag(u8){} } }),
     }, "db-");
@@ -563,7 +563,7 @@ test "Compose.concat keeps same-named groups apart when field names differ" {
 
 test "Compose.concat end to end: generate, parse, merged help" {
     const a = .{
-        .port = Flag(u16){ .short = "p" },
+        .port = Flag(u16){ .short = "p", .default = dap.Default(u16){ .direct = 0 } },
         .net = Group(.{ .host = Flag(String){} }, "network"),
         .speed = Alt(.{ .fast = .{ .n = Flag(u8){} } }),
         .build = Command(.{ .help = "Build." }, .{ .jobs = Flag(u8){} }),
@@ -849,4 +849,173 @@ test "Compose.shift rejects an empty or malformed prefix" {
     if (false) {
         comptime _ = Compose.shift(.{ .x = Flag(u8){} }, "a b");
     }
+}
+
+test "M42: shift preserves a list field, its default and its parsing" {
+    const shifted = Compose.shift(.{
+        .n = Flag([]u64){ .short = "n", .default = dap.defaultValue([]u64, &.{ 1, 2 }) },
+        .files = Argument([]u64){ .default = dap.defaultValue([]u64, &.{ 7, 8 }) },
+    }, "db-");
+
+    try std.testing.expectEqualStrings("db-n", shifted.n.long.?);
+    try std.testing.expect(shifted.n.short == null);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, shifted.n.default.?.direct.?);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, shifted.files.default.?.direct.?);
+
+    const CLI = dap.generate(App{ .name = "list-shift", .help = "List shift." }, shifted);
+
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: dap.Diag = .{};
+    var view = try CLI.parse(std.testing.allocator, t.value, null, &.{}, &diag);
+    defer CLI.deinit(&view, std.testing.allocator);
+    try std.testing.expectEqual([]u64, @TypeOf(view.n));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, view.n);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, view.files);
+
+    diag.deinit(std.testing.allocator);
+    diag = .{};
+    var filled = try CLI.parse(std.testing.allocator, t.value, null, &.{
+        "--db-n", "5", "--db-n", "6", "9", "10",
+    }, &diag);
+    defer CLI.deinit(&filled, std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 5, 6 }, filled.n);
+    try std.testing.expectEqualSlices(u64, &.{ 9, 10 }, filled.files);
+
+    const help = try CLI.helpText(std.testing.allocator);
+    defer std.testing.allocator.free(help);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--db-n=DB-N...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--n=") == null);
+}
+
+test "M42: concat keeps a list field with its type, default and parsing" {
+    const left = .{
+        .n = Flag([]u64){ .long = "n", .default = comptime dap.defaultValue([]u64, &.{ 1, 2 }) },
+        .files = Argument([]u64){ .default = comptime dap.defaultValue([]u64, &.{ 7, 8 }) },
+    };
+    const right = .{
+        .verbose = Flag(bool){ .short = "v" },
+        .port = Flag(u16){ .short = "p", .default = dap.Default(u16){ .direct = 0 } },
+    };
+    const merged = Compose.concat(left, right);
+
+    try std.testing.expectEqual(Flag([]u64), @TypeOf(merged.n));
+    try std.testing.expectEqual(Flag(bool), @TypeOf(merged.verbose));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, merged.n.default.?.direct.?);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, merged.files.default.?.direct.?);
+
+    const CLI = dap.generate(App{ .name = "list-concat", .help = "List concat." }, merged);
+
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: dap.Diag = .{};
+    var view = try CLI.parse(std.testing.allocator, t.value, null, &.{ "--n", "5", "9" }, &diag);
+    defer CLI.deinit(&view, std.testing.allocator);
+    try std.testing.expectEqual([]u64, @TypeOf(view.n));
+    try std.testing.expectEqualSlices(u64, &.{5}, view.n);
+    try std.testing.expectEqualSlices(u64, &.{9}, view.files);
+    try std.testing.expectEqual(@as(u16, 0), view.port);
+    try std.testing.expect(!view.verbose);
+
+    diag.deinit(std.testing.allocator);
+    diag = .{};
+    var defaults = try CLI.parse(std.testing.allocator, t.value, null, &.{"--verbose"}, &diag);
+    defer CLI.deinit(&defaults, std.testing.allocator);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, defaults.n);
+    try std.testing.expectEqualSlices(u64, &.{ 7, 8 }, defaults.files);
+    try std.testing.expect(defaults.verbose);
+
+    const help = try CLI.helpText(std.testing.allocator);
+    defer std.testing.allocator.free(help);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--n=N...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--port=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "Default value: 1, 2.") != null);
+}
+
+test "M45: shift preserves a string list field, its default and its parsing" {
+    const shifted = Compose.shift(.{
+        .inc = Flag(dap.StringList){
+            .long = "inc",
+            .default = dap.defaultValue(dap.StringList, &.{ "a", "b" }),
+        },
+    }, "db-");
+
+    try std.testing.expectEqualStrings("db-inc", shifted.inc.long.?);
+    try std.testing.expect(shifted.inc.short == null);
+    const declared = shifted.inc.default.?.direct.?;
+    try std.testing.expectEqual(@as(usize, 2), declared.len);
+    try std.testing.expectEqualStrings("a", declared[0]);
+    try std.testing.expectEqualStrings("b", declared[1]);
+
+    const CLI = dap.generate(App{ .name = "string-list-shift", .help = "String list shift." }, shifted);
+
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: dap.Diag = .{};
+    defer diag.deinit(std.testing.allocator);
+
+    var view = try CLI.parse(std.testing.allocator, t.value, null, &.{ "--db-inc", "a" }, &diag);
+    defer CLI.deinit(&view, std.testing.allocator);
+    try std.testing.expectEqual(dap.StringList, @TypeOf(view.inc));
+    try std.testing.expectEqual(@as(usize, 1), view.inc.len);
+    try std.testing.expectEqualStrings("a", view.inc[0]);
+
+    const help = try CLI.helpText(std.testing.allocator);
+    defer std.testing.allocator.free(help);
+    try std.testing.expect(std.mem.indexOf(u8, help, "--db-inc=DB-INC...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help, "Default value: a, b.") != null);
+}
+
+test "M45: concat keeps a string list field beside a bool flag" {
+    const left = .{
+        .inc = Flag(dap.StringList){
+            .long = "inc",
+            .default = comptime dap.defaultValue(dap.StringList, &.{ "a", "b" }),
+        },
+    };
+    const right = .{
+        .verbose = Flag(bool){ .short = "v" },
+    };
+    const merged = Compose.concat(left, right);
+
+    try std.testing.expectEqual(Flag(dap.StringList), @TypeOf(merged.inc));
+    try std.testing.expectEqual(Flag(bool), @TypeOf(merged.verbose));
+    const declared = merged.inc.default.?.direct.?;
+    try std.testing.expectEqual(@as(usize, 2), declared.len);
+    try std.testing.expectEqualStrings("a", declared[0]);
+    try std.testing.expectEqualStrings("b", declared[1]);
+
+    const CLI = dap.generate(App{ .name = "string-list-concat", .help = "String list concat." }, merged);
+
+    const TestInit = @import("test_init.zig").TestInit;
+    var t: TestInit = undefined;
+    t.setup(std.process.Environ.empty);
+    defer t.deinit();
+
+    var diag: dap.Diag = .{};
+    defer diag.deinit(std.testing.allocator);
+
+    var view = try CLI.parse(std.testing.allocator, t.value, null, &.{ "--inc", "a", "--verbose" }, &diag);
+    defer CLI.deinit(&view, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 1), view.inc.len);
+    try std.testing.expectEqualStrings("a", view.inc[0]);
+    try std.testing.expect(view.verbose);
+
+    var default_diag: dap.Diag = .{};
+    defer default_diag.deinit(std.testing.allocator);
+    var defaults = try CLI.parse(std.testing.allocator, t.value, null, &.{}, &default_diag);
+    defer CLI.deinit(&defaults, std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), defaults.inc.len);
+    try std.testing.expectEqualStrings("a", defaults.inc[0]);
+    try std.testing.expectEqualStrings("b", defaults.inc[1]);
+    try std.testing.expect(!defaults.verbose);
 }

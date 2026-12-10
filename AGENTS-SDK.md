@@ -44,25 +44,25 @@ The public surface is re-exported from `src/root.zig`. There is no prelude.
 `dap.generate(app: dap.App, def: anytype)` is a comptime function returning a namespace. The following members are part
 of the public contract:
 
-| Member           | Type                                                          | Description                                                                       |
-| ---------------- | ------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `View`           | type                                                          | Result struct for one successful parse.                                           |
-| `parse`          | `fn (alloc, init, i18n, args, diag) ParseError!View`          | Parse the payload. Exits on help and usage failure (§6).                          |
-| `deinit`         | `fn (*View, alloc) void`                                      | Release every owned field. Namespace function, not a method.                      |
-| `helpText`       | `fn (alloc) HelpError!String`                                 | Render help with `app.help_renderer.style`, the declaration default locale, and a highlight the destination supports. |
-| `helpData`       | `fn (alloc) Allocator.Error!HelpData`                         | Build the plain-data help model. Caller releases it.                              |
-| `usage`          | `fn (anytype) HelpError!void`                                 | Print the context-sensitive page for a `View`, in the locale it carries.          |
-| `completion`     | `fn (alloc, app_name, shell, locale) Completion`              | Build a lazy completion-script handle. Root level only.                           |
-| `i18n`           | `fn () I18n.Builder`                                          | Root-only builder seeded with the default locale and required keys.               |
-| `default_locale` | `I18n.Locale`                                                 | The generated, complete default locale for this declaration.                      |
-| `i18n_keys`      | `[]const dap.String`                                          | Every key translation must supply, including `builtin_help`.                      |
-| `command`        | `fn (anytype) ?CommandPayload`                                | Switch over the active subcommand. Present only when the level declares commands. |
-| `CommandPayload` | type                                                          | Union of subcommand `View`s. Present only with commands.                          |
-| `app_meta`       | `dap.App`                                                     | The `App` passed to `generate`.                                                   |
+| Member           | Type                                                 | Description                                                                                                           |
+| ---------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `View`           | type                                                 | Result struct for one successful parse.                                                                               |
+| `parse`          | `fn (alloc, init, i18n, args, diag) ParseError!View` | Parse the payload. Exits on help and usage failure (§6).                                                              |
+| `deinit`         | `fn (*View, alloc) void`                             | Release every owned field. Namespace function, not a method.                                                          |
+| `helpText`       | `fn (alloc) HelpError!String`                        | Render help with `app.help_renderer.style`, the declaration default locale, and a highlight the destination supports. |
+| `helpData`       | `fn (alloc) Allocator.Error!HelpData`                | Build the plain-data help model. Caller releases it.                                                                  |
+| `usage`          | `fn (anytype) HelpError!void`                        | Print the context-sensitive page for a `View`, in the locale it carries.                                              |
+| `completion`     | `fn (alloc, app_name, shell, locale) Completion`     | Build a lazy completion-script handle. Root level only.                                                               |
+| `i18n`           | `fn () I18n.Builder`                                 | Root-only builder seeded with the default locale and required keys.                                                   |
+| `default_locale` | `I18n.Locale`                                        | The generated, complete default locale for this declaration.                                                          |
+| `i18n_keys`      | `[]const dap.String`                                 | Every key translation must supply, including `builtin_help`.                                                          |
+| `command`        | `fn (anytype) ?CommandPayload`                       | Switch over the active subcommand. Present only when the level declares commands.                                     |
+| `CommandPayload` | type                                                 | Union of subcommand `View`s. Present only with commands.                                                              |
+| `app_meta`       | `dap.App`                                            | The `App` passed to `generate`.                                                                                       |
 
-`View`, `parse`, `helpText`, `helpData`, `usage`, `completion`, `i18n`, `default_locale`, `i18n_keys` and `deinit`
-exist at every command level, but `i18n()` is a compile error on a non-root namespace. `command` and `CommandPayload`
-exist only at levels that declare at least one command; referencing them elsewhere is a compile error.
+`View`, `parse`, `helpText`, `helpData`, `usage`, `completion`, `i18n`, `default_locale`, `i18n_keys` and `deinit` exist
+at every command level, but `i18n()` is a compile error on a non-root namespace. `command` and `CommandPayload` exist
+only at levels that declare at least one command; referencing them elsewhere is a compile error.
 
 `App`:
 
@@ -95,8 +95,8 @@ optional flag. Declaration order determines `View` field order and positional ar
   "on by default".
 - `.i18n` names a translation for `.help`: a field-name-shaped identifier (`[_A-Za-z][_0-9A-Za-z]*`, ASCII, non-empty)
   that is unique across the whole declaration tree and never `builtin_help`. `App.i18n`, `CommandMeta.i18n` and
-  enumeration branch keys participate. The literal a key carries is unique too, so no two keys map to the same value;
-  a field without a key may repeat any help text. Without a registered locale the declaration's generated English locale
+  enumeration branch keys participate. The literal a key carries is unique too, so no two keys map to the same value; a
+  field without a key may repeat any help text. Without a registered locale the declaration's generated English locale
   resolves the key to the same `.help` literal.
 
 Long flags accept `--name value` and `--name=value`. Short flags are always explicit through `.short` and accept
@@ -108,19 +108,32 @@ Long flags accept `--name value` and `--name=value`. Short flags are always expl
 pub fn Flag(comptime T: type) type
 ```
 
-| Field               | Type                                         | Default             | Meaning                          |
-| ------------------- | -------------------------------------------- | ------------------- | -------------------------------- |
-| `long`              | `?String`                                    | `null` (field name) | Long wire name.                  |
-| `short`             | `?String`                                    | `null`              | Short alias, without the dash.   |
-| `shortonly`         | `bool`                                       | `false`             | Drop the long spelling.          |
-| `value_placeholder` | `?String`                                    | `null`              | Override the `<VAL>` placeholder.|
-| `default`           | `?Default(T)`                                | `null`              | Env or direct default.           |
-| `validation`        | `?fn (Allocator, T) Allocator.Error!?String` | `null`              | Value check.                     |
-| `help`              | `String`                                     | `""`                | Help description.                |
-| `i18n`              | `?String`                                    | `null`              | Translation key for `help`.      |
-| `completion`        | `?Completion.Predictor`                      | `null`              | Completion value source.         |
+| Field               | Type                                         | Default             | Meaning                           |
+| ------------------- | -------------------------------------------- | ------------------- | --------------------------------- |
+| `long`              | `?String`                                    | `null` (field name) | Long wire name.                   |
+| `short`             | `?String`                                    | `null`              | Short alias, without the dash.    |
+| `shortonly`         | `bool`                                       | `false`             | Drop the long spelling.           |
+| `value_placeholder` | `?String`                                    | `null`              | Override the `<VAL>` placeholder. |
+| `default`           | `?Default(T)`                                | `null`              | Env or direct default.            |
+| `validation`        | `?fn (Allocator, T) Allocator.Error!?String` | `null`              | Value check.                      |
+| `help`              | `String`                                     | `""`                | Help description.                 |
+| `i18n`              | `?String`                                    | `null`              | Translation key for `help`.       |
+| `completion`        | `?Completion.Predictor`                      | `null`              | Completion value source.          |
 
 A non-boolean flag consumes one value. A boolean flag consumes no value.
+
+`T` may be a mutable slice `[]E` of a supported element type, which makes the flag **variadic**: it accumulates one
+element per occurrence (`--n 1 --n 2`, `-n 1 -n 2`, `--n=1 --n=2` and any mix append to the same field in wire order),
+while a repeated non-list flag keeps the last value. A list flag always consumes a value, `[]bool` included, so `--n` at
+the end of the wire is `MissingValue`; `--n` still takes the next token verbatim even when it looks like `--other`. The
+View field is `[]E`. `[]const E` is rejected: every append reallocates, so the slice must be mutable. `[]const u8` stays
+the string value, so a `u8` slice as the element is the one permitted nesting: `[]String` (`[][]const u8`, aliased as
+`dap.StringList`) and `[][]u8` are repeatable string options and work exactly like any other list. Any other nested
+list (`[][]u64`, `[][2]u8`, `[]const []const u8`) is a compile error (§13).
+
+A variadic flag with no default is required (`MissingRequired` when absent); `dap.defaultValue([]E, &.{})` spells "zero
+or more", and `dap.Optional(dap.Flag([]E))` keeps "absent" distinct from "empty". Only a direct default is supported
+(§3.4).
 
 A declared `short` is exactly one ASCII byte from `[0-9A-Za-z]`; digits are legal, so `-1`/`-2` work.
 
@@ -129,7 +142,8 @@ makes `--field` an unknown flag (with the usual typo suggestion). Help renders i
 `--long` form and no `", "` separator.
 
 `value_placeholder` overrides the `<VAL>` text in help; the default is the long name (or field name) uppercased. A
-direct default still wins in the flag section, and a `bool` flag may not declare one.
+`bool` flag may not declare one. For a non-variadic flag a direct default still wins in the flag section; a variadic
+flag always shows the placeholder and renders its default as a clause (§8.3).
 
 Write `help` as a sentence ending with a period. Keep the existing punctuation when the text already ends with `!`, `?`,
 `...`, a Unicode ellipsis (`…`), or a Unicode/full-width period (`。`, `．`); Simplified Chinese uses `。`.
@@ -152,15 +166,28 @@ pub fn Argument(comptime T: type) type
 Arguments fill positional slots in declaration order. Only the last declared argument may carry a default. An argument
 without a default is required. Optional arguments are not supported. The `help` punctuation rule from §3.2 applies.
 
+A mutable slice `[]E` makes the argument **variadic** and, like a default, that is legal only on the last argument. It
+is greedy: each bare token from its slot on appends one element, an interleaved flag does not end the list, and `--`
+feeds it. `-1` is still parsed as a flag, so negative values need the terminator: `dap.Argument([]i64){} -- -1 -2`. Zero
+bare tokens on a required variadic argument is `MissingRequired`; a direct default (§3.4) makes it optional on the wire.
+The `[]const E` and non-string nested-list rules from §3.2 apply.
+
 ### 3.4 `Default(T)` and `defaultValue`
 
 ```zig
-pub fn Default(comptime T: type) type // { direct: ?T, env: ?String }
-pub fn defaultValue(comptime T: type, value: T) Default(T) // .{ .direct = value }
+pub fn Default(comptime T: type) type // { direct: ?Payload(T), env: ?String }
+pub fn defaultValue(comptime T: type, value: Payload(T)) Default(T) // .{ .direct = value }
 ```
 
+`Payload(T)` is `[]const E` when `T` is a list `[]E`, and `T` otherwise, so `dap.defaultValue([]u64, &.{ 1, 2 })` and
+`dap.defaultValue([]u64, &.{})` coerce naturally. A string list takes `dap.defaultValue(dap.StringList, &.{ "a", "b" })`,
+because `Payload(dap.StringList)` is `[]const []const u8`; the mutable form `[][]u8` needs mutable elements (a
+`[1]u8` array or `@constCast`) since a string literal is `[]const u8`. A list default is copied into owned memory when
+it is installed in the `View`, so the comptime slice is never freed and `CLI.deinit` releases the copy uniformly.
+
 Value precedence, from highest to lowest: argv, environment, direct default, type zero value. An environment value is
-decoded like a wire token; a malformed value is reported against the field.
+decoded like a wire token; a malformed value is reported against the field. An environment default on a list is a
+compile error: a list has no defined wire shape to split into elements, and there is no implicit empty default.
 
 ### 3.5 Optional flags
 
@@ -169,9 +196,10 @@ pub fn Optional(comptime flag: anytype) ?@TypeOf(flag)
 ```
 
 Both `dap.Optional(dap.Flag(T){...})` and `@as(?dap.Flag(T), dap.Flag(T){...})` declare an optional flag. The `View`
-field type is `?T` and is `null` when the flag is absent. Rules:
+field type is `?T` (`?[]E` for a list) and is `null` when the flag is absent. Rules:
 
 - An optional flag must not declare a default.
+- A present list holds at least one element, because the flag always takes a value.
 - Validation is skipped when the value is `null`.
 - Optional arguments are rejected.
 - An optional flag is not allowed inside an `Alt` branch.
@@ -309,8 +337,8 @@ has no leading or trailing `-`. The outer call's prefix appears first: `shift(sh
 - Any other same-named pair is a compile error.
 
 Cross-input collisions are compile errors for: a flat field name (group and `Alt` members included), a positional
-argument display name, a long or short flag anywhere in either command tree, a top-level command name or synonym, and
-an i18n key (so a duplicate surfaces at the `concat` call site instead of later in `generate`). Help literals are not
+argument display name, a long or short flag anywhere in either command tree, a top-level command name or synonym, and an
+i18n key (so a duplicate surfaces at the `concat` call site instead of later in `generate`). Help literals are not
 compared and may repeat. Inside a merged `Alt`, duplicate branch field names and duplicate branch tags are also errors.
 Diagnostics name the class and the dotted declaration-field path on each side, for example
 `flag name '--port' clash in declarations (left serve.port, right net.p)` or
@@ -328,10 +356,17 @@ remains the responsibility of `generate`.
 
 The following value types are supported without extra code:
 
-- `bool`: accepts `true`, `false`, `1`, `0`; never consumes an explicit value when used as a flag.
+- `bool`: accepts `true`, `false`, `1`, `0`, `yes`, `no`, `on` and `off`, ASCII case-insensitive; a flag never consumes
+  the following token. Every bool entry point shares the decoder: a bare `--switch`, `--switch=VALUE`, `-s=VALUE` and a
+  positional bool token. An empty `--switch=` and any other spelling (including `y`, `maybe`) is `InvalidWire`.
 - All integer types (`u8`...`u64`, `i8`...`i64`, `usize`, `isize`): base 10.
 - All float types (`f16`...`f128`, including `f80`): `std.fmt.parseFloat`.
-- `dap.String`, an alias of `[]const u8`.
+- `dap.String`, an alias of `[]const u8`. Because a `u8` slice is the string value, `[]const u8` and `[]u8` are never
+  lists.
+- A mutable slice `[]E` of a builtin scalar, an enumeration or a custom type (§4.2): a variadic value. See §3.2 and §3.3
+  for the flag and argument rules.
+- A string list, `dap.StringList` / `[][]const u8` or `[][]u8`: the one permitted nested slice, a variadic value of
+  `dap.String` elements. Every other nesting is rejected.
 - Any type produced by `Enumeration` (§4.3).
 
 ### 4.2 Custom value types
@@ -350,7 +385,8 @@ pub fn deinit(self: *Self, allocator: std.mem.Allocator) void
 - `encode` returns an allocator-owned wire spelling that the caller frees.
 - `deinit` releases the value's internals and must not call `allocator.destroy(self)`.
 
-A missing method, or an unsupported type, is a compile error.
+A missing method, or an unsupported type, is a compile error. A custom type may also be a list element: every element
+owns its internals, and the generated `View.deinit` calls each element's `deinit` before freeing the slice.
 
 ### 4.3 `Enumeration(T)` and `Enum`
 
@@ -384,8 +420,8 @@ The result is a value type with:
 - `decode`, `encode`, `deinit` satisfying §4.2.
 
 `helps[i]` is `null` only when the branch declares no help; an explicitly empty text stays a non-null empty slice.
-`help_i18n[i]` is `null` when the branch has no help or its help has no key, and an empty key means "no translation".
-A key cannot exist without the `help` pair that owns it. Help rendering resolves a keyed branch through the selected
+`help_i18n[i]` is `null` when the branch has no help or its help has no key, and an empty key means "no translation". A
+key cannot exist without the `help` pair that owns it. Help rendering resolves a keyed branch through the selected
 locale (`error.UnknownTranslationKey` when missing) and interpolates the possible values into the page as §8.3
 describes. Completion renders a keyed branch through the generation-time locale, with `helps[i] orelse ""` as the
 literal fallback; an empty key means no translation.
@@ -411,7 +447,8 @@ Use it like any other value type:
 `CLI.View` is a generated struct with the following layout, in order:
 
 1. `builtin_help: bool`, the injected `-h, --help` flag (always first);
-2. one field per declared flag or argument, in declaration order, with group members flattened; optional flags are `?T`;
+2. one field per declared flag or argument, in declaration order, with group members flattened; optional flags are `?T`
+   (`?[]T` for a list), and a list value is a `[]T`;
 3. a zero-sized `__command<rank>` tag that makes every level's `View` nominally distinct;
 4. a hidden `__i18n: *const dap.I18n.Locale`, the locale `parse` selected;
 5. a hidden `__no_color: bool`, whether `NO_COLOR` was set and non-empty in `init.minimal.environ` (§8.1);
@@ -421,9 +458,9 @@ Use it like any other value type:
 `View` types of different command levels are distinct even when their layouts match. A `View` contains only fields;
 methods are exposed on the namespace, not on the value.
 
-`CLI.deinit(&view, allocator)` releases every owned field: string slices, custom value internals, the active `Alt`
-payload and every active command sub-`View`. It requires a `var` view and is valid once, on a `View` returned by a
-successful parse. It is not idempotent.
+`CLI.deinit(&view, allocator)` releases every owned field: string slices, list slices (each element's internals first),
+custom value internals, the active `Alt` payload and every active command sub-`View`. It requires a `var` view and is
+valid once, on a `View` returned by a successful parse. It is not idempotent.
 
 ---
 
@@ -457,7 +494,11 @@ pub fn parse(
 
 Parsing rules:
 
-- `--` terminates flag and command recognition; every remaining token is a positional literal.
+- `--` terminates flag and command recognition; every remaining token is a positional literal. It also feeds a variadic
+  argument, so `-- -1 -2` is the way to pass negative values; `-1` without it is still an `UnknownFlag`.
+- A list flag accumulates one element per occurrence, in wire order; a repeated non-list flag keeps the last value.
+- A variadic argument is greedy: every bare token from its slot on appends one element, and an interleaved flag does not
+  end the list (`app a --verbose b` yields `{a, b}`). It is always the last argument (§3.3).
 - A non-boolean flag without a value is a `MissingValue` failure.
 - An unmatched long or short token is an `UnknownFlag` failure. It is first retried against ancestor levels.
 - A positional token with no free slot is a `TooManyArguments` failure.
@@ -526,42 +567,41 @@ defer allocator.free(same);
 ```
 
 `helpText` builds a `HelpData` and renders it with `App.help_renderer.style` and `CLI.default_locale`; it returns
-`HelpError!String` because a declared key may be missing. `helpData` exposes the model for custom renderers, man pages or
-documentation and takes the locale at render time. Nothing help-related runs unless one of these functions is called.
+`HelpError!String` because a declared key may be missing. `helpData` exposes the model for custom renderers, man pages
+or documentation and takes the locale at render time. Nothing help-related runs unless one of these functions is called.
 
-`CLI.usage(view)` prints the context-sensitive help page for a `View` of any level, using the same renderer and the locale
-carried by that `View`. It is the usual response when a command level was entered but no subcommand was selected.
+`CLI.usage(view)` prints the context-sensitive help page for a `View` of any level, using the same renderer and the
+locale carried by that `View`. It is the usual response when a command level was entered but no subcommand was selected.
 
-`helpText` and `CLI.usage(view)` return and print the *rendered* page, so the configured highlight is applied only when it
-can be seen. The decision is per destination and capability-only:
+`helpText` and `CLI.usage(view)` return and print the _rendered_ page, so the configured highlight is applied only when
+it can be seen. The decision is per destination and capability-only:
 
-| Path                            | Destination        | Capability source                        |
-| ------------------------------- | ------------------ | ---------------------------------------- |
-| `-h`/`--help` intercept         | stdout             | `std.Io.File.supportsAnsiEscapeCodes`    |
-| `CLI.usage(view)`               | stdout             | same, plus `view.__no_color`             |
-| failure page                    | stderr             | same, plus `NO_COLOR`                    |
-| standalone diagnostics          | stderr             | same, for the suggested spelling         |
-| `helpText`                      | none (returns it)  | stdout                                   |
+| Path                    | Destination       | Capability source                     |
+| ----------------------- | ----------------- | ------------------------------------- |
+| `-h`/`--help` intercept | stdout            | `std.Io.File.supportsAnsiEscapeCodes` |
+| `CLI.usage(view)`       | stdout            | same, plus `view.__no_color`          |
+| failure page            | stderr            | same, plus `NO_COLOR`                 |
+| standalone diagnostics  | stderr            | same, for the suggested spelling      |
+| `helpText`              | none (returns it) | stdout                                |
 
 A destination that is not a terminal, a terminal without ANSI support (`TERM=dumb` included), or an environment with a
-set, non-empty `NO_COLOR` downgrades every scheme, custom ones included, to `.flat`; `NO_COLOR=` (empty) does nothing. The
-fallback is byte-identical to a declaration configured `.flat`: column widths are measured before escapes are added, so
-only the codes disappear. `NO_COLOR` is read from `init.minimal.environ`, the only environment `parse` consults, and
-stored in the `View`
-(`__no_color`), so `usage` and the help intercept agree with it after the parse; the force-color variables
-(`FORCE_COLOR`, `CLICOLOR_FORCE`) and `CLICOLOR` are ignored. dap never calls `enableAnsiEscapeCodes`, so it never mutates
-console mode; an old Windows console without virtual terminal processing therefore stays plain. A custom *renderer*
-receives the downgraded `HelpData` but may emit its own escapes, which are outside dap's control.
+set, non-empty `NO_COLOR` downgrades every scheme, custom ones included, to `.flat`; `NO_COLOR=` (empty) does nothing.
+The fallback is byte-identical to a declaration configured `.flat`: column widths are measured before escapes are added,
+so only the codes disappear. `NO_COLOR` is read from `init.minimal.environ`, the only environment `parse` consults, and
+stored in the `View` (`__no_color`), so `usage` and the help intercept agree with it after the parse; the force-color
+variables (`FORCE_COLOR`, `CLICOLOR_FORCE`) and `CLICOLOR` are ignored. dap never calls `enableAnsiEscapeCodes`, so it
+never mutates console mode; an old Windows console without virtual terminal processing therefore stays plain. A custom
+_renderer_ receives the downgraded `HelpData` but may emit its own escapes, which are outside dap's control.
 
 Width is decided independently of color, per path:
 
-| Path                            | Destination       | Width                                                        |
-| ------------------------------- | ----------------- | ------------------------------------------------------------ |
-| `-h`/`--help` intercept         | stdout            | terminal query, then `COLUMNS`, then the declared target      |
-| `CLI.usage(view)`               | stdout            | terminal query, then the declared target (no `COLUMNS`)       |
-| failure page / diagnostics      | stderr            | terminal query, then `COLUMNS`, then the declared target      |
-| `helpText`                      | stdout            | terminal query, then the declared target (no `COLUMNS`)       |
-| `helpData()` and custom renders | none              | exactly `App.target_usage_width`, the OS is never queried     |
+| Path                            | Destination | Width                                                     |
+| ------------------------------- | ----------- | --------------------------------------------------------- |
+| `-h`/`--help` intercept         | stdout      | terminal query, then `COLUMNS`, then the declared target  |
+| `CLI.usage(view)`               | stdout      | terminal query, then the declared target (no `COLUMNS`)   |
+| failure page / diagnostics      | stderr      | terminal query, then `COLUMNS`, then the declared target  |
+| `helpText`                      | stdout      | terminal query, then the declared target (no `COLUMNS`)   |
+| `helpData()` and custom renders | none        | exactly `App.target_usage_width`, the OS is never queried |
 
 `COLUMNS` is consulted only on paths that own the process `Init`, because `usage` and `helpText` receive none. A
 measured width is clamped into `[40, App.target_usage_width]`.
@@ -617,21 +657,27 @@ Group
 - Short and long names occupy aligned sub-columns. A value placeholder is `=DEFAULT` when a direct default exists,
   `=$NAME` when only an environment default exists, and `=NAME` in upper case otherwise (or the declared
   `value_placeholder`).
-- A default that renders empty is quoted as `""`, both in the `=DEFAULT` placeholder and in the default clause.
-- Flag groups are ordered by name, with the ungrouped bucket first. Inside a flag section the rows are ordered
-  `help` family, then `version` family, then by the lowercased long name (the lowercased short name for a `shortonly`
-  flag), compared bytewise and stably. `-h, --help` therefore leads its section, a declared `--version` follows, and a
-  `--verbose` that also owns `-v` stays in the normal run. The usage header, argument sections and command sections
-  keep declaration order.
+- A default that renders empty is quoted as `""`, both in the `=DEFAULT` placeholder and in the default clause. A list
+  default renders its elements joined with `, ` (`1, 2`; a custom element through `encode`, a string element verbatim),
+  and an empty list renders as `""`. An empty list and a single empty string element are indistinguishable (`""`).
+- Flag groups are ordered by name, with the ungrouped bucket first. Inside a flag section the rows are ordered `help`
+  family, then `version` family, then by the lowercased long name (the lowercased short name for a `shortonly` flag),
+  compared bytewise and stably. `-h, --help` therefore leads its section, a declared `--version` follows, and a
+  `--verbose` that also owns `-v` stays in the normal run. The usage header, argument sections and command sections keep
+  declaration order.
 - Required flags render as `--name` or `--name=VALUE`; optional booleans render as `[--flag]`; positional arguments
   render as `<arg>` or `[<arg>]` when they have any default, including an environment-only one.
+- A list value advertises repetition: a flag key and usage fragment are `--n=N...` (`-C=COUNT...` for a shortonly flag),
+  and an argument token is `<FILES>...` or `[<FILES>]...`. A variadic flag always shows the placeholder in its key; when
+  it also declares a direct default, the default moves into the `Default value: <val>.` clause instead of replacing the
+  placeholder. A non-variadic defaulted flag keeps today's rule: the default is the key, with no clause.
 - Optional (`?T`) flags are listed in the flags section but omitted from the usage header.
 - In the usage header, a value-taking flag with a default is omitted from the required list, a bool flag with any
   default is omitted entirely, and `[flags]` appears when at least one flag has a default.
 - `Alt` flags are not listed individually in the usage line. Each `Alt` renders one alternation clause, for example
   `(--file=FILE | --url=URL)`.
 
-All widths are *visual* widths: a CJK character occupies two columns, a combining mark none, everything else one. Every
+All widths are _visual_ widths: a CJK character occupies two columns, a combining mark none, everything else one. Every
 column figure below is measured on the raw text before highlight codes are inserted.
 
 Let `left_size` be the widest left column of the section, with no exclusions. The right column starts at
@@ -639,9 +685,9 @@ Let `left_size` be the widest left column of the section, with no exclusions. Th
 column instead of being wrapped.
 
 A flag section switches, as a whole, to the stacked form when the page is at most 60 columns wide or when its flag
-column (`indent.len + left_size + column_padding / 2`) is strictly more than 38% of the page width; never at width
-`0`, and exactly 38% stays two-column. The key keeps its own line and the help starts at column 10, wrapping at that
-same offset:
+column (`indent.len + left_size + column_padding / 2`) is strictly more than 38% of the page width; never at width `0`,
+and exactly 38% stays two-column. The key keeps its own line and the help starts at column 10, wrapping at that same
+offset:
 
 ```text
   -h, --help
@@ -650,14 +696,14 @@ same offset:
           Long option.
 ```
 
-A key wider than the page is printed whole, and a row with no help and no clauses produces no second line. Argument
-and command sections never stack and always keep a two-column layout.
+A key wider than the page is printed whole, and a row with no help and no clauses produces no second line. Argument and
+command sections never stack and always keep a two-column layout.
 
-The right-hand content (help, default clause, values clause) is wrapped greedily inside a window of `width - H`
-columns (at least 12 for argument sections, at least 1 for flags). A break is allowed after a run of ASCII spaces and
-immediately after CJK punctuation (`。`, `，`, `、`, `；`, `：`, `！`, `？`); CJK prose without spaces stays on one line.
-A word wider than the window is printed whole and never truncated. A literal newline in the text is a hard break. The
-usage header, the section headings and the left keys are never wrapped.
+The right-hand content (help, default clause, values clause) is wrapped greedily inside a window of `width - H` columns
+(at least 12 for argument sections, at least 1 for flags). A break is allowed after a run of ASCII spaces and
+immediately after CJK punctuation (`。`, `，`, `、`, `；`, `：`, `！`, `？`); CJK prose without spaces stays on one
+line. A word wider than the window is printed whole and never truncated. A literal newline in the text is a hard break.
+The usage header, the section headings and the left keys are never wrapped.
 
 The app description wraps with no indentation at the page width, and each diagnostic line does the same.
 
@@ -689,8 +735,7 @@ Column form: more than four branches, or at least one declaring help (the declar
   `H + 4 + name_width + 4`. In the stacked form `H` is already 10, so the same arithmetic applies.
 - A branch whose declared help resolves to empty, whether unkeyed or translated, prints only its name, with no `- ` and
   no trailing spaces. There is no trailing period anywhere in the block.
-- When the row's help text is empty and it has no default clause, the row ends at the left column and the block
-  follows.
+- When the row's help text is empty and it has no default clause, the row ends at the left column and the block follows.
 - The single-line clause wraps as part of the row.
 - `Group` members and `Alt` branch flags take the same path. An empty `Enumeration` prints nothing.
 
@@ -699,8 +744,8 @@ and one ASCII `.`. For an enumeration argument the order is default then values,
 `Output mode. Default value: json. Possible values: json, yaml.` A non-enumeration argument prints only the default
 clause; an argument without a default prints only its values. An environment-only default renders as `$NAME`.
 
-Branch names in the values clause and the value in the default clause are highlighted `flags_value`; labels,
-separators, padding and branch help stay `plain`.
+Branch names in the values clause and the value in the default clause are highlighted `flags_value`; labels, separators,
+padding and branch help stay `plain`.
 
 ### 8.4 Context-sensitive help
 
@@ -751,6 +796,7 @@ pub const HelpData = struct {
         optional: bool = false,
         i18n: ?String = null, // translation key for `help`
         values: []Value = &.{},
+        variadic: bool = false, // list value: `...` in the key, default as a clause
     };
     pub const Argument = struct {
         name: String,
@@ -758,6 +804,7 @@ pub const HelpData = struct {
         default: ?String,
         i18n: ?String = null, // translation key for `help`
         values: []Value = &.{},
+        variadic: bool = false, // list value: `...` in the token
     };
     pub const FlagGroup = struct { name: ?String, flags: []Flag };
     pub const ArgGroup = struct { name: ?String, args: []Argument };
@@ -801,10 +848,14 @@ itself; `emptyHelpData` sets both to `0`, and a `width` of `0` means "unbounded:
 both fields from the deepest scope, so a merged page never renders at `0`.
 
 `values` holds an enumeration's branches in declaration order. It is empty for non-enumeration types and for an empty
-`Enumeration`. `Value.help == null` means the branch declared no help, while `help = ""` means help was declared with
-an empty literal; the renderer keeps that distinction to pick the layout before consulting a locale. The slice, its
-names, and its non-null `help`/`i18n` strings are duplicated by `helpData` and freed by `deinit`. Because `usage_alts`
-shallow copies `Flag`, its `values` slices stay owned by `flag_groups` and are never freed through `usage_alts`.
+`Enumeration`; a list of an `Enumeration` fills it with the element enumeration's branches, exactly like the scalar
+counterpart. `Value.help == null` means the branch declared no help, while `help = ""` means help was declared with an
+empty literal; the renderer keeps that distinction to pick the layout before consulting a locale. The slice, its names,
+and its non-null `help`/`i18n` strings are duplicated by `helpData` and freed by `deinit`. Because `usage_alts` shallow
+copies `Flag`, its `values` slices stay owned by `flag_groups` and are never freed through `usage_alts`.
+
+`variadic` is set from the declaration's value type (a non-`u8` slice) and never owns memory. A renderer uses it to
+append `...` to the flag value token or the argument token, and a custom renderer may use it to describe repetition.
 
 ### 8.6 Highlighting
 
@@ -822,9 +873,9 @@ emission paths substitute the effective one.
 ## 9. Internationalization
 
 Declarations name translations with `.i18n` keys; a caller registers comptime locales and hands the builder to `parse`.
-The selected locale travels in the `View`, so `usage` renders post-parse without the environment. A non-null key that the
-selected locale lacks is `error.UnknownTranslationKey`, never an English fallback. A declaration that registers nothing
-renders its own `.help` literals byte-for-byte.
+The selected locale travels in the `View`, so `usage` renders post-parse without the environment. A non-null key that
+the selected locale lacks is `error.UnknownTranslationKey`, never an English fallback. A declaration that registers
+nothing renders its own `.help` literals byte-for-byte.
 
 ```zig
 pub const I18n = struct {
@@ -895,9 +946,9 @@ pub const I18n = struct {
 - The prefilled set is `ru`, `zh`, `es`, `it`, `fr`, `de`, `ko`, `ja`. Tags are the caller's choice: the Japanese
   template is `ja` but is normally appended as `ja_JP` (and optionally also `ja`). `Meta` supplies headings,
   placeholders and the `possible_values`/`default_value` labels (each includes its own trailing space), `Builtin` only
-  the `builtin_help` pair, and `Diag` the four diagnostic templates (one `{s}` for `field_invalid`, `token_invalid`
-  and `message`; two for `did_you_mean`). `Locale.validate` requires every `Meta` and `Builtin` field to be non-empty,
-  so a user-written locale literal must supply the two new `Meta` fields.
+  the `builtin_help` pair, and `Diag` the four diagnostic templates (one `{s}` for `field_invalid`, `token_invalid` and
+  `message`; two for `did_you_mean`). `Locale.validate` requires every `Meta` and `Builtin` field to be non-empty, so a
+  user-written locale literal must supply the two new `Meta` fields.
 - `CLI.i18n()` seeds the builder with `CLI.default_locale` under `""` and `CLI.i18n_keys`; it is a compile error on a
   non-root namespace. `CLI.default_locale` remains available for callers that intentionally render the declaration
   default.
@@ -925,10 +976,9 @@ untouched because their text arrives at runtime.
 
 `CLI.completion(allocator, app_name, shell, locale)` builds a `CLI.Completion` handle for the whole command tree.
 `locale` is `*const dap.I18n.Locale`, normally `i18n.locale(init.minimal.environ)` from the same builder handed to
-`parse`, or
-`&CLI.default_locale`. Construction is infallible and does no work: it takes no `View`, does not parse, does not read
-the environment, performs no I/O and performs no validation. The pointer is stored, so every render uses the same
-locale.
+`parse`, or `&CLI.default_locale`. Construction is infallible and does no work: it takes no `View`, does not parse, does
+not read the environment, performs no I/O and performs no validation. The pointer is stored, so every render uses the
+same locale.
 
 ```zig
 var completion = CLI.completion(allocator, "my-app", .zsh, i18n.locale(init.minimal.environ));
@@ -1017,10 +1067,11 @@ The callback owns its result: it allocates the slice, each `value` and each non-
 Static literals are invalid. The route frees a successful result; a failing callback must release its own partial
 result.
 
-A predictor is legal on plain and optional flags, group and `Alt` members, positional arguments, and targets with
-defaults. It is a compile error on `bool` and `Enumeration` targets, including `.disabled`. A predictor replaces the
-static values of its target. It runs on an empty positional word, never after `--`, and `--flag=value` strips the
-`--flag=` prefix before matching and re-attaches it to every result.
+A predictor is legal on plain and optional flags, group and `Alt` members, positional arguments, list targets, and
+targets with defaults. It is a compile error on `bool` targets and on enumeration targets, including `.disabled`; for a
+list, the rule reads the element type, so a predictor on `[]<Enumeration>` is rejected while `[]bool` stays legal (each
+occurrence takes a value). A predictor replaces the static values of its target. It runs on an empty positional word,
+never after `--`, and `--flag=value` strips the `--flag=` prefix before matching and re-attaches it to every result.
 
 ### 10.3 Candidate selection
 
@@ -1034,6 +1085,10 @@ shows one category, in order:
 A non-empty prefix shows matching commands, matching flags, and values of the current positional slot. Enumeration
 values are offered as declared; other argument types contribute only through predictors. Typing `-` or `--v` reaches
 flags even while a positional is pending.
+
+A variadic positional slot stays live: the generated scripts clamp the completed-word count to that slot index, so its
+enumeration values (and its predictor) keep being offered after the first element. A level without a variadic slot emits
+no clamp.
 
 A long flag pairs with its short alias, and a command pairs with its synonym. zsh and fish merge a matching pair into
 one row; the inserted spelling is the one that matched. bash keeps one plain candidate per spelling.
@@ -1109,15 +1164,19 @@ dap.Validate.intNotZero(u8) // non-zero integer, comptime factory
 
 Validation runs on every value whether it came from argv, an environment variable or a direct default. It also runs over
 the members of an active `Alt` branch. A failed validation reports `InvalidValue` with `diag.field` and `diag.message`.
+A list spec's validator has the same shape with `T = []E`, so it receives the whole slice and loops over the elements
+itself; a failed element decode is reported before validation, with `diag.field` and `diag.token` set.
 
 ---
 
 ## 12. Ownership
 
-- `View` owns every string and custom value it stores. Strings from argv, the environment and direct defaults are
-  duplicated with the allocator passed to `parse`.
-- Release a successful `View` with `CLI.deinit(&view, allocator)`. It frees strings, calls custom `deinit` methods,
-  releases the active `Alt` branch and recurses into active command sub-views. It is not idempotent.
+- `View` owns every string, list slice and custom value it stores. Strings from argv, the environment and direct
+  defaults are duplicated with the allocator passed to `parse`; a list grows by reallocation, and a direct list default
+  is copied element by element.
+- Release a successful `View` with `CLI.deinit(&view, allocator)`. It frees strings, frees list slices after releasing
+  each element, calls custom `deinit` methods, releases the active `Alt` branch and recurses into active command
+  sub-views. It is not idempotent.
 - `CLI.deinit` is a namespace function. `view.deinit(...)` does not compile, and the receiver must be a `var`.
 - An arena is the simplest lifetime. Explicit `CLI.deinit` matters when a general-purpose allocator is used.
 - `Diag.deinit` frees only `message`; `field`, `token` and `unknown` are borrowed.
@@ -1141,13 +1200,18 @@ The following are compile errors:
   spelling; same-level duplicates are rejected separately.
 - Duplicate command names or synonyms within a level; a command field name colliding with a flag or group member.
 - Mixing commands and positional arguments in one declaration.
-- A non-last argument with a default.
+- A non-last argument with a default, or a variadic argument that is not the last argument.
 - A value type without `decode`/`encode`/`deinit`.
+- A nested list value type other than a string list: a slice whose element is itself a slice, such as `[][]u64`. One
+  level of string slices (`[]String`) is allowed; `[][2]u8` falls through to the generic not-decodable error.
+- A const, non-`u8` slice value type: a list must be a mutable `[]T`, because every append reallocates. This covers
+  `[]const []const u8`.
+- An environment default on a list value.
 - A boolean flag with a direct default of `true`.
 - An optional flag with a default, an optional argument, or an optional flag inside an `Alt` branch.
 - An `Alt` with zero branches, duplicate tags, a non-flag member, a defaulted member, or an optional member.
 - Declaring a field named `help` with `.long = "help"` (the builtin already owns it).
-- A completion predictor on a `bool` or `Enumeration` target.
+- A completion predictor on a `bool` or `Enumeration` target, including an enumeration element of a list.
 - `App.target_usage_width` below 80.
 - A `shortonly` flag without a `short`, or with an explicit `long`.
 - A `short` that is not exactly one ASCII byte from `[0-9A-Za-z]`.
@@ -1159,8 +1223,8 @@ The following are compile errors:
 - A `Locale` or `withUser` map with an invalid key or a builtin collision; a malformed `Diag` template.
 - `Builder.append` with an empty or duplicate locale tag, an invalid locale, or a missing required key.
 - `Compose.shift` with an empty or malformed prefix, or over a `shortonly` flag (it has no long name to prefix).
-- `Compose.concat` with a non-mergeable same-named pair, a cross-input name collision (i18n keys included), or
-  duplicate branch names or tags inside a merged `Alt`.
+- `Compose.concat` with a non-mergeable same-named pair, a cross-input name collision (i18n keys included), or duplicate
+  branch names or tags inside a merged `Alt`.
 
 ---
 
@@ -1173,14 +1237,15 @@ The following are compile errors:
 | Required            | Required iff no default. Booleans are always optional and default to `false`.                                |
 | Precedence          | argv > environment > direct default > zero value.                                                            |
 | Defaults            | Only the last argument may have one.                                                                         |
+| Variadic            | A mutable `[]T` accumulates per occurrence (argument greedily); only `[]const T` rejected.                   |
 | Terminator          | `--` makes the rest literal and stops command handoff.                                                       |
 | Commands            | A command token hands the remaining payload to that level. `command(view)` dispatches; tags are field names. |
-| Flags across levels | A flag missing locally is retried on ancestors; names are unique along a chain; siblings may reuse.        |
+| Flags across levels | A flag missing locally is retried on ancestors; names are unique along a chain; siblings may reuse.          |
 | `Alt`               | At most one branch active; all members of the active branch are required.                                    |
 | Optional flags      | `?T`, `null` when absent, no defaults, validation skipped when null.                                         |
 | Help                | `-h`/`--help` anywhere bypasses checks, renders the deepest merged page and exits 0.                         |
-| Width               | The page targets `App.target_usage_width`, narrows to the terminal (min 40) and wraps at visual columns.      |
-| Localization        | `.i18n` keys resolve through the locale `parse` selected; `null` or no match uses the generated default.      |
+| Width               | The page targets `App.target_usage_width`, narrows to the terminal (min 40) and wraps at visual columns.     |
+| Localization        | `.i18n` keys resolve through the locale `parse` selected; `null` or no match uses the generated default.     |
 | Failure             | Diagnostics plus the deepest merged help page on stderr, exit 1.                                             |
 | Ownership           | `View` owns its data; release once with `CLI.deinit`.                                                        |
 | Composition         | `shift` prefixes long names and drops shorts; `concat` appends fields, merging same-named groups and Alts.   |

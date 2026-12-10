@@ -7,6 +7,14 @@
 const std = @import("std");
 const dap = @import("dap");
 
+/// Enumeration behind `pick`'s variadic `rest` argument. Completion offers its
+/// values from the element type, so the same slot keeps firing after the
+/// clamp.
+const Mode = dap.Enumeration(.{
+    .red = dap.Enum{},
+    .green = dap.Enum{},
+});
+
 /// Callback predictor used by the `--cb` flag and the `pick` command's first
 /// argument. It returns two values, one carrying help.
 fn callback(
@@ -124,6 +132,15 @@ pub const CLI = dap.generate(dap.App{
         .path = dap.Argument(dap.String){
             .help = "Path.",
             .completion = dap.Completion.fs(.{ .wildcard = "*.txt" }),
+        },
+        .rest = dap.Argument([]Mode){
+            .help = "Rest.",
+        },
+    }),
+    .walk = dap.Command(.{ .help = "Walk." }, .{
+        .steps = dap.Argument([]u16){
+            .help = "Steps.",
+            .completion = dap.Completion.custom(callback),
         },
     }),
 });

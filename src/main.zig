@@ -98,6 +98,11 @@ const def = .{
         .help = "Custom type translating 1,2,3 into [1, 2, 3].",
         .i18n = "custom",
     },
+    .list = dap.Flag([]u64){
+        .long = "list",
+        .default = dap.defaultValue([]u64, &[_]u64{ 1, 2 }),
+        .help = "List of ints.",
+    },
     .command1 = dap.Command(
         .{ .name = "command-1", .help = "Command 1.", .i18n = "command1" },
         .{},

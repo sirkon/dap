@@ -168,6 +168,23 @@ pub fn checkArgumentDefaults(comptime specs: []const Spec) void {
     }
 }
 
+/// A variadic argument saturates its slot: every bare token from that slot on
+/// lands in it, so a later argument could never bind. Only the last argument
+/// may be variadic.
+pub fn checkVariadicArguments(comptime specs: []const Spec) void {
+    comptime {
+        for (specs, 0..) |a, i| {
+            if (a.kind != .argument) continue;
+            if (!a.variadic) continue;
+            for (specs[i + 1 ..]) |b| {
+                if (b.kind == .argument) {
+                    @compileError("variadic argument '" ++ a.name ++ "' must be the last argument");
+                }
+            }
+        }
+    }
+}
+
 /// One flag discovered somewhere in the declaration tree, together with the
 /// level path it lives at. Drives the chain uniqueness check (D6).
 pub const FlagOrigin = struct {

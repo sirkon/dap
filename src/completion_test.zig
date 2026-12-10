@@ -894,6 +894,9 @@ test "completion integration: bash predictors" {
     try bashExpect(work, "filesystem positional", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test pick alpha ''", 3, &.{
         "assets/", "native-dir/", "native-file.txt", "plain.txt",
     });
+    try bashExpect(work, "variadic positional values", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test pick alpha x.txt ''", 4, &.{ "red", "green" });
+    try bashExpect(work, "variadic positional clamp", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test pick alpha x.txt one ''", 5, &.{ "red", "green" });
+    try bashExpect(work, "variadic predictor after clamp", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test walk a b c ''", 5, &.{ "alpha", "beta" });
 
     const off = try bashCompopt(work, "disabled compopt", PREDICTOR_SCRIPT_BASH, PREDICTOR_IDENT, "dap-predictor-test --off ''", 2) orelse return error.SkipZigTest;
     defer std.testing.allocator.free(off);
@@ -968,6 +971,12 @@ test "completion integration: zsh predictors" {
         "native-dir/",
         "native-file.txt",
         "plain.txt",
+    });
+    try zshExpectDisplays(work, "zsh variadic positional values", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test pick alpha x.txt ''", &.{ "green", "red" });
+    try zshExpectDisplays(work, "zsh variadic positional clamp", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test pick alpha x.txt one ''", &.{ "green", "red" });
+    try zshExpectDisplays(work, "zsh variadic predictor after clamp", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test walk a b c ''", &.{
+        "alpha  -- Alpha value.",
+        "beta",
     });
 
     try zshExpectDisplays(work, "zsh dynamic width and escape", PREDICTOR_SCRIPT_ZSH, "_dap_predictor_test", "dap-predictor-test --shape ''", &.{
@@ -1051,5 +1060,11 @@ test "completion integration: fish predictors" {
     });
     try fishExpect(work, "fish filesystem positional", PREDICTOR_SCRIPT_FISH, "dap-predictor-test pick alpha ", &.{
         "assets/", "native-dir/", "native-file.txt", "plain.txt",
+    });
+    try fishExpectLines(work, "fish variadic positional values", PREDICTOR_SCRIPT_FISH, "dap-predictor-test pick alpha x.txt ", &.{ "green", "red" });
+    try fishExpectLines(work, "fish variadic positional clamp", PREDICTOR_SCRIPT_FISH, "dap-predictor-test pick alpha x.txt one ", &.{ "green", "red" });
+    try fishExpectLines(work, "fish variadic predictor after clamp", PREDICTOR_SCRIPT_FISH, "dap-predictor-test walk a b c ", &.{
+        "alpha\tAlpha value.",
+        "beta",
     });
 }

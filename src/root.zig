@@ -3,6 +3,7 @@
 
 pub const App = @import("dap.zig").App;
 pub const String = @import("dap.zig").String;
+pub const StringList = @import("dap.zig").StringList;
 pub const Kind = @import("dap.zig").Kind;
 pub const Default = @import("dap.zig").Default;
 pub const defaultValue = @import("dap.zig").defaultValue;
